@@ -1,0 +1,85 @@
+  PCD T31 - ServiciulVideoSpectrograma | Raport Milestone 1
+
+-- Ce face proiectul --
+
+Proiectul implementeaza un serviciu de analiza audio/video care
+primeste un fisier de intrare (.wav, .mp3 sau .mp4) si genereaza
+spectrograma Mel corespunzatoare acestuia.
+
+Rularea se face printr-un singur script:
+
+  bash run.sh <fisier.wav / .mp3 / .mp4>
+
+Exemplu real rulat:
+
+  bash run.sh output/riana.wav
+
+-- Ce se intampla in spate (pasi) --
+
+1. CONVERSIE AUDIO
+   Fisierul de intrare este convertit automat la format WAV mono,
+   22050 Hz, 16-bit, folosind ffmpeg.
+   Output: output/input_converted.wav
+
+2. COMPILARE
+   Codul sursa (demo_milestone1.cpp + config_loader.c) este
+   compilat cu g++ la fiecare rulare, asigurand ca se foloseste
+   mereu cea mai recenta versiune.
+
+3. RULARE DEMO (C/C++)
+   Programul demo_milestone1 executa urmatorii pasi:
+   - Citeste configuratia din config/server.cfg
+     (port=8080, output_dir=./output, log_level=1)
+   - Citeste variabilele de mediu (HOME, USER, PCD_SERVER, PATH)
+   - Creeaza un proces copil prin fork()
+   - Procesul copil:
+       * Incarca fisierul audio cu LibrosaC
+       * Calculeaza spectrograma Mel (128 benzi, FFT=2048, hop=512)
+       * Scrie rezultatul binar in output/demo_<PID>.bin
+       * Trimite rezultatele catre parinte prin pipe (IPC)
+   - Procesul parinte asteapta copilul si afiseaza rezultatele
+
+4. GENERARE IMAGINE
+   Un script Python citeste fisierul .bin produs si genereaza
+   o imagine PNG cu spectrograma vizualizata (colormap inferno).
+   Output: output/spectrogram.png
+
+-- Output-ul unui rulari reale --
+
+  Config:  port=8080 | output_dir=./output | log_level=1
+
+  Environment Variables (getenv):
+    HOME       = /home/alina
+    USER       = alina
+    PCD_SERVER = (not set)
+
+  [parent 15781] Forking worker...
+  [child  15782] Incarc audio: output/input_converted.wav
+  [child  15782] 4.426.752 samples @ 22050 Hz (200.76 s)
+  [child  15782] Mel spectrogram: 128 benzi x 8647 frames
+  [child  15782] Scris: ./output/demo_15781.bin
+
+  Rezultat (de la copil via pipe):
+    status      : 0 (OK)
+    output_file : ./output/demo_15781.bin
+    sample_rate : 22050 Hz
+    n_mels      : 128
+    n_frames    : 8647
+    duration    : 200.76 s
+
+  Salvat: ./output/spectrogram.png
+
+-- Fisiere produse in folderul output/ --
+
+  input_converted.wav   - Fisierul audio convertit (mono, 22050 Hz)
+  demo_<PID>.bin        - Spectrograma Mel in format binar
+                          (header: n_mels[int32] + n_frames[int32],
+                           urmat de n_mels x n_frames valori float32)
+  spectrogram.png       - Vizualizarea spectrogrammei (16x6 inch, 150 dpi)
+
+-- Tehnologii folosite --
+
+  Limbaje : C (C11), C++ (C++14), Python 3, Bash
+  Librarii : libconfig, LibrosaC, ffmpeg, NumPy, Matplotlib
+  IPC      : fork() + pipe() (POSIX)
+  I/O      : open / write / close (POSIX, fara fopen/fwrite)

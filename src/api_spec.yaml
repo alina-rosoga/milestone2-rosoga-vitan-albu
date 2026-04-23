@@ -1,0 +1,210 @@
+openapi: "3.0.0"
+info:
+  title: ServiciulVideoSpectrograma
+  version: "1.0"
+  description: >
+    SOAP/TCP audio and video analysis service — Milestone 1.
+    Serviciu gSOAP care ofera analiza spectrograma Mel pentru fisiere audio/video,
+    interogare joburi asincrone si extractie de cadre din video.
+  contact:
+    name: PCD T31
+
+servers:
+  - url: http://localhost:8080/soap
+    description: Server local gSOAP (SOAP over HTTP)
+
+paths:
+  /soap#analyzeAudio:
+    post:
+      summary: Analizeaza un fisier audio si returneaza spectrograma Mel
+      description: >
+        Primeste calea catre un fisier audio/video de pe serverul local,
+        parametrii de procesare (sample rate, numar de benzi Mel, dimensiune FFT,
+        hop length) si returneaza calea catre fisierul binar cu spectrograma,
+        precum si metadate despre procesare.
+      operationId: analyzeAudio
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalyzeAudioRequest'
+      responses:
+        '200':
+          description: Raspuns procesare spectrograma (succes sau eroare)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyzeAudioResponse'
+
+  /soap#getJobStatus:
+    post:
+      summary: Interogheaza statusul unui job asincron (stub M1)
+      description: >
+        Permite clientului sa verifice statusul unui job de procesare pornit
+        anterior. In Milestone 1 aceasta operatie este implementata ca stub.
+      operationId: getJobStatus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobStatusRequest'
+      responses:
+        '200':
+          description: Statusul curent al jobului
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobStatusResponse'
+
+  /soap#extractVideoFrame:
+    post:
+      summary: Extrage un cadru dintr-un fisier video la un timestamp dat
+      description: >
+        Primeste calea catre un fisier video, un timestamp in secunde si
+        calea unde sa salveze imaginea PNG extrasa. Returneaza dimensiunile
+        cadrului extras.
+      operationId: extractVideoFrame
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtractFrameRequest'
+      responses:
+        '200':
+          description: Rezultatul extractiei de cadru
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtractFrameResponse'
+
+components:
+  schemas:
+
+    AnalyzeAudioRequest:
+      type: object
+      required:
+        - inputFilePath
+      properties:
+        inputFilePath:
+          type: string
+          description: Calea catre fisierul audio/video de pe sistemul de fisiere al serverului
+          example: "/data/audio/riana.wav"
+        targetSampleRate:
+          type: integer
+          description: Sample rate tinta; 0 = nativ (nemodificat)
+          example: 22050
+        nMels:
+          type: integer
+          description: Numarul de benzi Mel; 0 = implicit (128)
+          example: 128
+        nFft:
+          type: integer
+          description: Dimensiunea ferestrei FFT; 0 = implicit (2048)
+          example: 2048
+        hopLength:
+          type: integer
+          description: Hop length intre ferestre FFT; 0 = implicit (512)
+          example: 512
+
+    AnalyzeAudioResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+          description: 0 = succes, non-zero = eroare
+          example: 0
+        statusMessage:
+          type: string
+          description: Mesaj descriptiv ("OK" sau descrierea erorii)
+          example: "OK"
+        resultFilePath:
+          type: string
+          description: Calea catre fisierul binar cu spectrograma generata
+          example: "/data/output/demo_44053.bin"
+        sampleRate:
+          type: integer
+          description: Sample rate efectiv folosit la procesare
+          example: 22050
+        durationSeconds:
+          type: number
+          format: double
+          description: Durata fisierului audio analizat, in secunde
+          example: 3.14
+        nMels:
+          type: integer
+          description: Numarul de benzi Mel din fisierul de iesire
+          example: 128
+        nFrames:
+          type: integer
+          description: Numarul de cadre temporale din spectrograma
+          example: 128
+
+    JobStatusRequest:
+      type: object
+      required:
+        - jobId
+      properties:
+        jobId:
+          type: string
+          description: Identificatorul opac al jobului asincron
+          example: "job-44053"
+
+    JobStatusResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+          description: "0 = finalizat, 1 = in executie, 2 = in coada, -1 = eroare"
+          example: 0
+        statusMessage:
+          type: string
+          description: Mesaj human-readable despre starea jobului
+          example: "Done"
+        resultFilePath:
+          type: string
+          description: Calea rezultatului (non-null cand statusCode == 0)
+          example: "/data/output/demo_44053.bin"
+
+    ExtractFrameRequest:
+      type: object
+      required:
+        - videoFilePath
+        - timestampSeconds
+        - outputImagePath
+      properties:
+        videoFilePath:
+          type: string
+          description: Calea catre fisierul video de intrare
+          example: "/data/video/riana2.mp4"
+        timestampSeconds:
+          type: number
+          format: double
+          description: Timestamp-ul din video de unde se extrage cadrul, in secunde
+          example: 5.0
+        outputImagePath:
+          type: string
+          description: Calea unde va fi salvata imaginea PNG extrasa
+          example: "/data/output/frame_5s.png"
+
+    ExtractFrameResponse:
+      type: object
+      properties:
+        statusCode:
+          type: integer
+          description: 0 = succes, non-zero = eroare
+          example: 0
+        statusMessage:
+          type: string
+          description: Mesaj descriptiv ("OK" sau descrierea erorii)
+          example: "OK"
+        frameWidth:
+          type: integer
+          description: Latimea cadrului extras, in pixeli
+          example: 1280
+        frameHeight:
+          type: integer
+          description: Inaltimea cadrului extras, in pixeli
+          example: 720
