@@ -1,69 +1,109 @@
-# PCD T31 - Makefile
+# =============================================================================
+# PCD T31 - Makefile (Milestone 2)
+# =============================================================================
+# Build mixed C/C++ (Librosa-cpp este header-only C++ cu Eigen3).
+# Linkam totul cu g++ pentru a rezolva simbolurile C++.
+# =============================================================================
+
 CC      = gcc
-CFLAGS  = -Wall -Wextra -Wpedantic -Wformat=2 -Wshadow \
-          -Wstrict-prototypes -Wmissing-prototypes       \
-          -Wno-unused-parameter                          \
-          -std=c11 -D_POSIX_C_SOURCE=200809L             \
-          -Iinclude
+CXX     = g++
+
+# Flag-uri comune
+COMMON_FLAGS  = -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+                -Iinclude -I$(HOME)/.local/include -I/usr/include/eigen3 \
+                -D_POSIX_C_SOURCE=200809L
+
+CFLAGS   = $(COMMON_FLAGS) -std=c11   -Wstrict-prototypes -Wmissing-prototypes
+CXXFLAGS = $(COMMON_FLAGS) -std=c++14
 
 DEBUG ?= 0
 ifeq ($(DEBUG),1)
-    CFLAGS += -g -O0 -DDEBUG
+    CFLAGS   += -g -O0 -DDEBUG
+    CXXFLAGS += -g -O0 -DDEBUG
 else
-    CFLAGS += -O2 -DNDEBUG
+    CFLAGS   += -O2 -DNDEBUG
+    CXXFLAGS += -O2 -DNDEBUG
 endif
 
-LIBS_SOAP    = -lgsoap
-LIBS_CONFIG  = -lconfig
-LIBS_LIBROSA = -lrosacpp
-LIBS_THREAD  = -lpthread
-LIBS_MATH    = -lm
+# Librarii
+LIB_GSOAP   = -lgsoap
+LIB_CFG     = -lconfig
+LIB_PTHREAD = -lpthread
+LIB_M       = -lm
 
-SOAP_GEN = src/soapC.c src/soapServer.c src/soapClient.c
+# Sursele generate de soapcpp2
+SOAP_GEN_SRCS = src/soapC.c src/soapServer.c src/soapClient.c
 
-LIB_SRC = src/config_loader.c src/processing.c
+# Modulele server-side comune
+SERVER_OBJS = src/server.o src/soapds.o src/processing.o src/config_loader.o \
+              src/jobqueue.o src/soapC.o src/soapServer.o
 
-SERVERDS_SRC    = src/server.c src/soapds.c $(LIB_SRC) $(SOAP_GEN)
-INETCLIENT_SRC  = src/client.c $(SOAP_GEN)
-INETDS2_SRC     = src/inetds2.c src/processing.c
-INETSAMPLE2_SRC = src/inetsample2.c src/processing.c
-DEMO_SRC        = src/demo_milestone1.c src/config_loader.c src/processing.c
+ADMIN_OBJS  = src/admin_client.o src/soapC.o src/soapClient.o
+REMOTE_OBJS = src/remote_client.o src/soapC.o src/soapClient.o
 
-all: output serverds inetclient inetds2 inetsample2 demo_milestone1
+# Demo M1 (compatibilitate retroactiva)
+DEMO_OBJS   = src/demo_milestone1.o src/processing.o src/config_loader.o
 
-output:
-	mkdir -p output
+# Tinte
+TARGETS = serverds admin_client remote_client demo_milestone1
 
-serverds: $(SERVERDS_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS_SOAP) $(LIBS_CONFIG) $(LIBS_LIBROSA) $(LIBS_THREAD) $(LIBS_MATH)
+all: dirs soap_gen $(TARGETS)
 
-inetclient: $(INETCLIENT_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS_SOAP) $(LIBS_MATH)
+dirs:
+	@mkdir -p input output
 
-inetds2: $(INETDS2_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS_LIBROSA) $(LIBS_MATH)
+# =============================================================================
+# Reguli specifice
+# =============================================================================
 
-inetsample2: $(INETSAMPLE2_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS_LIBROSA) $(LIBS_MATH)
+serverds: $(SERVER_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_GSOAP) $(LIB_CFG) $(LIB_PTHREAD) $(LIB_M)
 
-demo_milestone1: $(DEMO_SRC)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS_CONFIG) $(LIBS_LIBROSA) $(LIBS_MATH)
+admin_client: $(ADMIN_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_GSOAP) $(LIB_M)
 
-demo: demo_milestone1
+remote_client: $(REMOTE_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_GSOAP) $(LIB_M)
 
-soap_gen:
-	soapcpp2 -c -S -Iinclude include/proto.h -d src/ -n include/
+demo_milestone1: $(DEMO_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_CFG) $(LIB_M)
 
-tidy:
-	clang-tidy src/server.c src/config_loader.c src/processing.c \
-	           src/soapds.c src/client.c src/demo_milestone1.c   \
-	           src/inetds2.c src/inetsample2.c -- -Iinclude -I$$HOME/.local/include \
-	           -I/usr/include/eigen3 -D_POSIX_C_SOURCE=200809L -std=c11
+# =============================================================================
+# Compilare obiecte
+# =============================================================================
+
+src/%.o: src/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+src/%.o: src/%.cpp
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+# =============================================================================
+# Generare cod gSOAP din proto.h
+# =============================================================================
+
+soap_gen: include/proto.h
+	soapcpp2 -c -w -Iinclude include/proto.h -d src/
+	@cp src/ServiciulVideoSpectrograma.nsmap include/proto.nsmap 2>/dev/null || true
+	@cp src/soapH.h include/soapH.h 2>/dev/null || true
+	@rm -f src/ServiciulVideoSpectrograma.*.xml src/*.wsdl src/*.xsd 2>/dev/null
+
+# =============================================================================
+# Test si curatare
+# =============================================================================
+
+test: all
+	./test_milestone2.sh
 
 clean:
-	rm -f serverds inetclient inetds2 inetsample2 demo_milestone1
-	rm -f src/soapC.c src/soapServer.c src/soapClient.c
-	rm -f include/soap*.h include/*.nsmap include/*.wsdl include/*.xsd
-	rm -f output/*.bin
+	rm -f src/*.o $(TARGETS)
+	rm -f input/* output/*.bin output/*.png 2>/dev/null || true
 
-.PHONY: all demo soap_gen tidy clean output
+distclean: clean
+	rm -f src/soapC.c src/soapServer.c src/soapClient.c
+	rm -f src/soapServerLib.c src/soapClientLib.c
+	rm -f src/soapH.h src/soapStub.h src/ServiciulVideoSpectrograma.nsmap
+	rm -f include/soapH.h include/proto.nsmap
+	rm -f src/ServiciulVideoSpectrograma.*.xml src/*.wsdl src/*.xsd
+
+.PHONY: all dirs soap_gen test clean distclean

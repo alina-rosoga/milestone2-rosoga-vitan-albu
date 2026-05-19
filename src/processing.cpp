@@ -176,6 +176,198 @@ static int process_spectrogram_worker(const proc_request_t*req,
     return 0;
 }
 
+/* ============================================================ */
+/*  read_audio_metadata - citeste header WAV (PCM 16-bit)        */
+/* ============================================================ */
+extern "C"
+int read_audio_metadata(const char *path, audio_meta_t *out)
+{
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(out->format, sizeof(out->format), "(fopen fail)"); return -1; }
+
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, f) != 12) { fclose(f); return -1; }
+
+    /* Suport doar WAV PCM aici (sau .bin / alte fisiere = metadate sumare) */
+    if (memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr+8, "WAVE", 4) != 0) {
+        /* Nu e WAV: incercam doar marime de fisier */
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fclose(f);
+        out->sample_rate = 0;
+        out->channels = 0;
+        out->bits_per_sample = 0;
+        out->n_samples = 0;
+        out->duration_s = 0;
+        snprintf(out->format, sizeof(out->format),
+                 "non-WAV (size=%ld bytes)", sz);
+        return 0;
+    }
+
+    int ch=1, sr=22050, bits=16;
+    long data_size=0;
+
+    uint8_t chunk_id[4];
+    uint32_t chunk_size;
+    while (fread(chunk_id, 1, 4, f) == 4) {
+        if (fread(&chunk_size, 4, 1, f) != 1) break;
+        if (memcmp(chunk_id, "fmt ", 4) == 0) {
+            uint8_t fmt[16];
+            if (fread(fmt, 1, 16, f) != 16) break;
+            if (chunk_size > 16) fseek(f, chunk_size - 16, SEEK_CUR);
+            ch   = fmt[2] | (fmt[3]<<8);
+            sr   = fmt[4]|(fmt[5]<<8)|(fmt[6]<<16)|(fmt[7]<<24);
+            bits = fmt[14] | (fmt[15]<<8);
+        } else if (memcmp(chunk_id, "data", 4) == 0) {
+            data_size = chunk_size;
+            break;
+        } else {
+            fseek(f, chunk_size, SEEK_CUR);
+        }
+    }
+    fclose(f);
+
+    out->sample_rate     = sr;
+    out->channels        = ch;
+    out->bits_per_sample = bits;
+    long total_samples = data_size / (bits/8);
+    out->n_samples = ch ? (total_samples / ch) : total_samples;
+    out->duration_s = (sr && ch) ? (double)out->n_samples / sr : 0.0;
+    snprintf(out->format, sizeof(out->format),
+             "WAV PCM %d-bit %dch %dHz", bits, ch, sr);
+    return 0;
+}
+
+/* ============================================================ */
+/*  convert_audio - resample + remix canale, scrie WAV iesire    */
+/* ============================================================ */
+extern "C"
+int convert_audio(const convert_request_t *req, convert_result_t *res)
+{
+    if (!req || !res) return -1;
+    memset(res, 0, sizeof(*res));
+
+    float *samples = NULL;
+    int n_samples = 0, sr = 0;
+    if (read_wav_samples(req->input_path, &samples, &n_samples, &sr) != 0) {
+        res->status = -1;
+        snprintf(res->error_msg, sizeof(res->error_msg),
+                 "Citire WAV esuata: %s", req->input_path);
+        return -1;
+    }
+
+    int target_sr = (req->target_sr > 0) ? req->target_sr : sr;
+    int target_ch = (req->target_channels > 0) ? req->target_channels : 1;
+    if (target_ch != 1 && target_ch != 2) target_ch = 1;
+
+    /* Resample naiv (linear). Suficient pentru conversie demonstrativa. */
+    int out_n = (int)((double)n_samples * target_sr / sr);
+    float *resampled = (float*)malloc((size_t)out_n * sizeof(float));
+    if (!resampled) {
+        free(samples);
+        res->status = -1;
+        snprintf(res->error_msg, sizeof(res->error_msg), "malloc esuat");
+        return -1;
+    }
+    for (int i = 0; i < out_n; i++) {
+        double t = (double)i * sr / target_sr;
+        int    a = (int)t;
+        if (a >= n_samples - 1) { resampled[i] = samples[n_samples-1]; continue; }
+        double f = t - a;
+        resampled[i] = samples[a] * (1.0f - (float)f) + samples[a+1] * (float)f;
+    }
+    free(samples);
+
+    /* Scriem WAV 16-bit cu canale = target_ch (duplicare mono->stereo daca e nevoie) */
+    FILE *fo = fopen(req->output_path, "wb");
+    if (!fo) { free(resampled); res->status=-1;
+        snprintf(res->error_msg, sizeof(res->error_msg),
+                 "fopen(%s) esuat", req->output_path);
+        return -1; }
+
+    long data_bytes = (long)out_n * target_ch * 2;
+    uint8_t hdr[44];
+    memcpy(hdr, "RIFF", 4);
+    uint32_t riff_sz = (uint32_t)(36 + data_bytes);
+    memcpy(hdr+4, &riff_sz, 4);
+    memcpy(hdr+8, "WAVE", 4);
+    memcpy(hdr+12, "fmt ", 4);
+    uint32_t fmt_sz = 16; memcpy(hdr+16, &fmt_sz, 4);
+    uint16_t fmt_code = 1; memcpy(hdr+20, &fmt_code, 2);
+    uint16_t ch16 = (uint16_t)target_ch; memcpy(hdr+22, &ch16, 2);
+    uint32_t sr32 = (uint32_t)target_sr; memcpy(hdr+24, &sr32, 4);
+    uint32_t byte_rate = (uint32_t)(target_sr * target_ch * 2);
+    memcpy(hdr+28, &byte_rate, 4);
+    uint16_t block_align = (uint16_t)(target_ch * 2); memcpy(hdr+32, &block_align, 2);
+    uint16_t bits16 = 16; memcpy(hdr+34, &bits16, 2);
+    memcpy(hdr+36, "data", 4);
+    uint32_t data_sz = (uint32_t)data_bytes; memcpy(hdr+40, &data_sz, 4);
+    fwrite(hdr, 1, 44, fo);
+
+    for (int i = 0; i < out_n; i++) {
+        float v = resampled[i];
+        if (v > 1.f) v = 1.f; if (v < -1.f) v = -1.f;
+        int16_t s = (int16_t)(v * 32767.f);
+        for (int c = 0; c < target_ch; c++) fwrite(&s, 2, 1, fo);
+    }
+    fclose(fo);
+    free(resampled);
+
+    res->status = 0;
+    res->sample_rate = target_sr;
+    res->channels    = target_ch;
+    res->n_samples   = out_n;
+    snprintf(res->error_msg, sizeof(res->error_msg), "OK");
+    return 0;
+}
+
+/* ============================================================ */
+/*  extract_video_frame - apeleaza ffmpeg pentru extractie PNG  */
+/* ============================================================ */
+extern "C"
+int extract_video_frame(const frame_request_t *req, frame_result_t *res)
+{
+    if (!req || !res) return -1;
+    memset(res, 0, sizeof(*res));
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "ffmpeg -nostdin -y -ss %.3f -i \"%s\" -frames:v 1 \"%s\" "
+        "2>/tmp/pcd_ffmpeg.log",
+        req->timestamp_s, req->video_path, req->output_path);
+
+    int rc = system(cmd);
+    if (rc != 0) {
+        res->status = -1;
+        snprintf(res->error_msg, sizeof(res->error_msg),
+                 "ffmpeg ext frame esuat (rc=%d) - vezi /tmp/pcd_ffmpeg.log", rc);
+        return -1;
+    }
+
+    /* Detectie dimensiune cu ffprobe (best-effort) */
+    char probe[1024];
+    snprintf(probe, sizeof(probe),
+        "ffprobe -v error -select_streams v:0 -show_entries stream=width,height "
+        "-of csv=p=0:s=x \"%s\" 2>/dev/null", req->output_path);
+    FILE *pf = popen(probe, "r");
+    int w = 0, h = 0;
+    if (pf) {
+        char line[64] = {0};
+        if (fgets(line, sizeof(line), pf)) {
+            sscanf(line, "%dx%d", &w, &h);
+        }
+        pclose(pf);
+    }
+    res->status = 0;
+    res->width = w;
+    res->height = h;
+    snprintf(res->error_msg, sizeof(res->error_msg), "OK");
+    return 0;
+}
+
 /* API public - process_spectrogram()                                 */
 extern "C"
 int process_spectrogram(const proc_request_t*req, proc_result_t*res)

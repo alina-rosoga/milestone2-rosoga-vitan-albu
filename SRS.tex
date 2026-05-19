@@ -1,0 +1,353 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf-8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[romanian]{babel}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+
+\geometry{left=2.5cm, right=2.5cm, top=2.5cm, bottom=2.5cm, headheight=15pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{PCD T31 --- SRS rev. 2.0}
+\fancyhead[R]{\thepage}
+\fancyfoot[C]{Software Requirements Specification}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    backgroundcolor=\color{gray!8}
+}
+
+\title{\textbf{PCD T31 --- Serviciu Web SOAP pentru Analiza Audio}\\
+       \large{Software Requirements Specification (SRS)}\\
+       \large{Revizia 2.0 --- Milestone 2}}
+\author{Echipa proiect}
+\date{Mai 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Acest document descrie cerințele funcționale și nefuncționale pentru proiectul
+\textbf{PCD T31}, un serviciu distribuit de analiză audio/video bazat pe SOAP/gSOAP.
+Revizia 2.0 extinde cerințele din Milestone~1 cu două tipuri de clienți
+(\textbf{ADMIN/UX} și \textbf{REMOTE/IN}), transfer \textbf{bidirecțional} de fișiere,
+coadă de procesare asincronă și un set extins de operații SOAP (16+ operații).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%==============================================================================
+\section{Introducere}
+%==============================================================================
+
+\subsection{Scopul documentului}
+Documentul definește \emph{ce} trebuie să realizeze sistemul, pentru dezvoltare,
+testare și evaluare la Milestone~2. Revizia 2.0 actualizează și clarifică
+cerințele din Milestone~1 (configurare, fork, demo local, spectrogramă Mel).
+
+\subsection{Domeniul de aplicare}
+\begin{itemize}
+    \item \textbf{Server SOAP} (\texttt{serverds}): ascultă cereri, procesează audio/video,
+          gestionează fișiere în \texttt{input/} și \texttt{output/}.
+    \item \textbf{Client ADMIN (UX)} (\texttt{admin\_client}): operații de întreținere,
+          \textbf{fără} transfer de fișiere.
+    \item \textbf{Client REMOTE (IN)} (\texttt{remote\_client}): operații complexe,
+          \textbf{cu} transfer de fișiere (upload și download).
+    \item \textbf{Demo M1} (\texttt{demo\_milestone1}): validare locală a procesării
+          (libconfig, fork, pipe, LibrosaCpp) --- păstrat pentru regresie.
+\end{itemize}
+
+\subsection{Definiții și abrevieri}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Termen} & \textbf{Semnificație} \\
+\midrule
+SOAP / gSOAP    & Protocol și toolkit pentru servicii web în C \\
+ADMIN (UX)      & Client de administrare, operații simple \\
+REMOTE (IN)     & Client utilizator final, operații cu fișiere \\
+DSP             & Procesare digitală de semnal \\
+LibrosaCpp      & Bibliotecă C++ (Eigen) pentru spectrograme Mel \\
+IPC             & Comunicare între procese (pipe, fork) \\
+Job / coadă     & Procesare asincronă cu identificator \texttt{jobId} \\
+\bottomrule
+\end{tabular}
+
+\subsection{Referințe}
+\begin{itemize}
+    \item Milestone~1 --- SRS inițial și demonstrație \texttt{demo\_milestone1}
+    \item Laborator PCD --- modele \texttt{inetds}, \texttt{unixds}, \texttt{threeds}
+    \item \texttt{include/proto.h} --- contractul operațiilor SOAP (sursă de adevăr API)
+\end{itemize}
+
+%==============================================================================
+\section{Descrierea generală}
+%==============================================================================
+
+\subsection{Perspectiva sistemului}
+Arhitectură \textbf{client--server}:
+\begin{enumerate}
+    \item Clientul REMOTE încarcă un fișier audio pe server (\texttt{uploadFile}).
+    \item Clientul solicită analiza (\texttt{analyzeAudio}, sincron sau asincron).
+    \item Serverul calculează spectrograma Mel (worker \texttt{fork} + LibrosaCpp).
+    \item Clientul descarcă rezultatul (\texttt{downloadFile}).
+    \item Clientul ADMIN monitorizează starea serverului și gestionează directoarele.
+\end{enumerate}
+
+\subsection{Utilizatori și roluri}
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Rol} & \textbf{Client} & \textbf{Transfer fișiere} \\
+\midrule
+Administrator & \texttt{admin\_client} & Nu \\
+Utilizator remote & \texttt{remote\_client} & Da (bidirecțional) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Constrângeri generale}
+\begin{itemize}
+    \item Platformă țintă: Linux (Ubuntu / WSL2).
+    \item Limbaj implementare: C11 + C++14 (modulul DSP).
+    \item Fișiere audio de test: WAV PCM 16-bit; dimensiuni modeste (până la câteva sute MB) la M2.
+    \item Milestone~3: fișiere foarte mari, optimizări transfer.
+\end{itemize}
+
+%==============================================================================
+\section{Cerințe funcționale}
+%==============================================================================
+
+\subsection{Grupul A --- Operații REMOTE (IN)}
+\label{sec:remote-ops}
+
+Aceste operații sunt expuse prin SOAP și apelate de \texttt{remote\_client}.
+Transferul de fișiere folosește tipul \texttt{xsd\_\_base64Binary} în envelope SOAP.
+
+\begin{longtable}{@{}p{3.2cm}p{9.5cm}@{}}
+\toprule
+\textbf{Operație} & \textbf{Descriere} \\
+\midrule
+\endhead
+\texttt{uploadFile} &
+Client $\rightarrow$ server. Parametri: \texttt{filename}, \texttt{targetDir} (input/output),
+\texttt{payload} binar. Răspuns: cale salvată, \texttt{bytesWritten}. \\
+\texttt{downloadFile} &
+Server $\rightarrow$ client. Parametri: \texttt{filename}, \texttt{sourceDir}.
+Răspuns: \texttt{payload} binar, \texttt{bytesSent}. \\
+\texttt{analyzeAudio} &
+Calculează spectrograma pentru \texttt{inputFilename} din \texttt{input/}.
+Parametri DSP: \texttt{targetSampleRate}, \texttt{nMels}, \texttt{nFft}, \texttt{hopLength}.
+Dacă \texttt{async=1}, returnează \texttt{jobId} și pune jobul în coadă. \\
+\texttt{getJobStatus} &
+Interoghează starea jobului: \texttt{queued}, \texttt{running}, \texttt{done}, \texttt{failed}, \texttt{cancelled}. \\
+\texttt{cancelJob} &
+Anulează un job aflat în coadă sau marchează cancel pentru job în execuție (best-effort). \\
+\texttt{getAudioMetadata} &
+Returnează sample rate, canale, biți, durată, format pentru un fișier din \texttt{input/}. \\
+\texttt{convertAudio} &
+Resample / remix canale; scrie WAV în \texttt{output/}. \\
+\texttt{extractVideoFrame} &
+Extrage un cadru PNG din video (FFmpeg) la \texttt{timestampSeconds}. \\
+\bottomrule
+\end{longtable}
+
+\textbf{Cerință M2-IN-1 (transfer bidirecțional):}
+Sistemul trebuie să implementeze atât \texttt{uploadFile} cât și \texttt{downloadFile}
+pentru notă maximă la rubrica de transfer (85--100\%).
+
+\textbf{Cerință M2-IN-2 (acoperire operații):}
+Cel puțin \textbf{70\%} din operațiile REMOTE definite în acest document trebuie
+să fie funcționale la livrare (7 din 8 = 87,5\%).
+
+\subsection{Grupul B --- Operații ADMIN (UX)}
+\label{sec:admin-ops}
+
+Apelate de \texttt{admin\_client}. \textbf{Nu} includ transfer de payload-uri fișiere mari.
+
+\begin{longtable}{@{}p{3.5cm}p{9.2cm}@{}}
+\toprule
+\textbf{Operație} & \textbf{Descriere} \\
+\midrule
+\endhead
+\texttt{pingServer}         & Health check; versiune server, epoch. \\
+\texttt{getServerStatus}    & Uptime, workers activi, joburi, memorie (best-effort). \\
+\texttt{getServerConfig}    & Port, \texttt{max\_workers}, directoare, \texttt{log\_level}. \\
+\texttt{setLogLevel}        & Setează verbozitatea (0--2). \\
+\texttt{listServerFiles}     & Listează fișiere din \texttt{input/} sau \texttt{output/}. \\
+\texttt{deleteServerFile}    & Șterge un fișier (basename, fără \texttt{..}). \\
+\texttt{getQueueStats}       & Statistici coadă: queued, running, completed, failed. \\
+\texttt{clearOutputDir}      & Șterge fișierele din \texttt{output/} dacă \texttt{confirm=1}. \\
+\bottomrule
+\end{longtable}
+
+\textbf{Cerință M2-UX-1:}
+Toate operațiile ADMIN de mai sus trebuie implementate la Milestone~2.
+
+\textbf{Cerință M2-UX-2:}
+Clientul ADMIN oferă mod \textbf{interactiv} (meniu) și mod \textbf{CLI} (comenzi individuale).
+
+\subsection{Cerințe moștenite din Milestone 1 (îmbunătățite)}
+\label{sec:m1-improved}
+
+\begin{enumerate}
+    \item \textbf{Spectrogramă Mel:} serverul produce fișier binar
+          \texttt{[n\_mels(int32)][n\_frames(int32)][float32...]} în \texttt{output/}.
+    \item \textbf{Configurare libconfig:} \texttt{config/server.cfg} --- \texttt{port},
+          \texttt{max\_workers}, \texttt{input\_dir}, \texttt{output\_dir}, \texttt{log\_level}.
+    \item \textbf{Concurență fork:} fiecare conexiune SOAP este deservită într-un proces copil;
+          procesarea DSP rulează în worker \texttt{fork} suplimentar (izolare crash).
+    \item \textbf{Demo M1:} \texttt{demo\_milestone1} demonstrează getopt, getenv, libconfig,
+          fork, pipe, I/O POSIX, LibrosaCpp --- fără rețea.
+    \item \textbf{Transport alternativ (opțional):} \texttt{inetds2}/\texttt{inetsample2},
+          \texttt{unixds} --- păstrate ca referință laborator; interfața principală rămâne SOAP.
+\end{enumerate}
+
+\subsection{Coadă de procesare asincronă (bonus M2)}
+\label{sec:queue}
+
+\begin{itemize}
+    \item Modul \texttt{jobqueue}: pool de thread-uri (\texttt{pthread}) + coadă FIFO protejată.
+    \item \texttt{analyzeAudio} cu \texttt{async=1} înscrie un \texttt{proc\_request\_t} și returnează \texttt{jobId}.
+    \item \texttt{getJobStatus} citește din istoricul joburilor recente.
+    \item Lipsa cozii reduce punctajul la rubrica de notare, dar nu blochează funcționalitatea sincronă.
+\end{itemize}
+
+%==============================================================================
+\section{Cerințe nefuncționale}
+%==============================================================================
+
+\subsection{Performanță}
+\begin{itemize}
+    \item Latența per cerere administrativă $<$ 1s (excl. procesare DSP).
+    \item Procesarea spectrogramei este limitată de LibrosaCpp și dimensiunea fișierului.
+    \item Timeout SOAP configurabil (implicit 300s pentru fișiere mari).
+\end{itemize}
+
+\subsection{Fiabilitate și robustețe}
+\begin{itemize}
+    \item Oprire grațioasă: SIGINT/SIGTERM opresc bucla \texttt{soap\_accept}.
+    \item Recoltare copii zombie: \texttt{waitpid(WNOHANG)} în procesul părinte.
+    \item Validare path: respins \texttt{..} și separatori în \texttt{filename}.
+    \item Crash în worker DSP nu oprește serverul principal.
+\end{itemize}
+
+\subsection{Securitate (nivel proiect)}
+\begin{itemize}
+    \item Fără autentificare în M2 (opțional viitor).
+    \item Limită mesaj SOAP: \texttt{SOAP\_MAX\_MSG\_SIZE} (512 MB).
+    \item Directoare dedicate \texttt{input/} și \texttt{output/} pe server.
+\end{itemize}
+
+\subsection{Portabilitate}
+Codul se compilează cu GCC, gSOAP, libconfig, Eigen3, LibrosaCpp (header-only în \texttt{\$HOME/.local}).
+
+\subsection{Ușurință în utilizare}
+\begin{itemize}
+    \item \texttt{make all} construiește \texttt{serverds}, \texttt{admin\_client}, \texttt{remote\_client}.
+    \item Variabilă de mediu \texttt{PCD\_SERVER} pentru endpoint.
+    \item Script \texttt{test\_milestone2.sh} pentru validare automată.
+\end{itemize}
+
+%==============================================================================
+\section{Interfețe externe}
+%==============================================================================
+
+\subsection{Interfață SOAP}
+\begin{itemize}
+    \item Endpoint implicit: \texttt{http://localhost:8080/soap}
+    \item Definiție: \texttt{include/proto.h}; generare: \texttt{make soap\_gen}
+    \item Stil: document/literal, namespace \texttt{urn:ServiciulVideoSpectrograma}
+\end{itemize}
+
+\subsection{Interfață fișiere}
+\begin{itemize}
+    \item Intrare: WAV PCM (16-bit); opțional MP4 pentru extragere cadru.
+    \item Ieșire spectrogramă: binar float32, antet \texttt{int32 x2}.
+    \item Ieșire cadru video: PNG.
+\end{itemize}
+
+\subsection{Interfață configurare}
+Fișier \texttt{config/server.cfg} (libconfig), secțiuni \texttt{server} și \texttt{processing}.
+
+%==============================================================================
+\section{Matrice trasabilitate (Milestone 2)}
+%==============================================================================
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Cerință} & \textbf{Componentă} & \textbf{Verificare} \\
+\midrule
+M2-IN-1 & \texttt{remote\_client}, \texttt{soapds} & upload + download \\
+M2-IN-2 & \texttt{proto.h} & $\geq$70\% operații REMOTE \\
+M2-UX-1 & \texttt{admin\_client} & 8 operații ADMIN \\
+M2-UX-2 & \texttt{admin\_client} & meniu + CLI \\
+M1 spectrogramă & \texttt{processing.cpp} & analyze + fișier .bin \\
+M1 config       & \texttt{config\_loader.c} & server.cfg \\
+Coadă bonus     & \texttt{jobqueue.c} & analyze-async + status \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%==============================================================================
+\section{Evoluție față de Milestone 1}
+%==============================================================================
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Milestone 1} & \textbf{Milestone 2 (acest document)} \\
+\midrule
+Un client SOAP simplu & ADMIN + REMOTE separați \\
+Cale absolută în cerere & Upload/download; basename pe server \\
+\texttt{getJobStatus} stub & Coadă reală + poll \\
+3 operații SOAP & 16 operații SOAP \\
+Fără \texttt{input\_dir} & Directoare input/output \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%==============================================================================
+\section{Anexe}
+%==============================================================================
+
+\subsection{Lista operațiilor SOAP (rev. 2.0)}
+\textbf{REMOTE:} \texttt{uploadFile}, \texttt{downloadFile}, \texttt{analyzeAudio},
+\texttt{extractVideoFrame}, \texttt{getAudioMetadata}, \texttt{convertAudio},
+\texttt{getJobStatus}, \texttt{cancelJob}.
+
+\textbf{ADMIN:} \texttt{pingServer}, \texttt{getServerStatus}, \texttt{listServerFiles},
+\texttt{deleteServerFile}, \texttt{getServerConfig}, \texttt{setLogLevel},
+\texttt{getQueueStats}, \texttt{clearOutputDir}.
+
+\subsection{Comenzi client}
+\begin{lstlisting}[language=bash]
+# Server
+./serverds -c config/server.cfg -v
+
+# Admin
+./admin_client ping
+./admin_client status
+./admin_client list-files input
+
+# Remote
+./remote_client upload audio.wav input
+./remote_client analyze audio.wav
+./remote_client download spec_x.bin output ./local.bin
+./remote_client chain audio.wav
+\end{lstlisting}
+
+\end{document}

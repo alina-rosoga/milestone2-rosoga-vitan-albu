@@ -28,7 +28,9 @@ int config_load(const char*path, server_config_t*out)
     out->port=DEFAULT_PORT;
     out->max_workers=MAX_WORKERS_DEFAULT;
     out->log_level=1;
+    out->start_time=time(NULL);
     strncpy(out->output_dir,    "./output",                   MAX_PATH_LEN - 1);
+    strncpy(out->input_dir,     "./input",                    MAX_PATH_LEN - 1);
     strncpy(out->soap_endpoint, "http://localhost:8080/soap", MAX_PATH_LEN - 1);
 
     if (config_read_file(&cfg, path)==CONFIG_FALSE) {
@@ -59,6 +61,11 @@ int config_load(const char*path, server_config_t*out)
     const char*odir;
     if (config_lookup_string(&cfg, "server.output_dir", &odir)==CONFIG_TRUE)
         strncpy(out->output_dir, odir, MAX_PATH_LEN - 1);
+
+    /* Server.input_dir */
+    const char*idir;
+    if (config_lookup_string(&cfg, "server.input_dir", &idir)==CONFIG_TRUE)
+        strncpy(out->input_dir, idir, MAX_PATH_LEN - 1);
 
     /* Server.soap_endpoint */
     const char*ep;
