@@ -1,0 +1,6 @@
+src/server.c                             FAIL (65 erori)
+src/soapds.c                             FAIL (169 erori)
+src/admin_client.c                       FAIL (223 erori)
+src/remote_client.c                      FAIL (224 erori)
+src/config_loader.c                      FAIL (23 erori)
+src/jobqueue.c                           FAIL (90 erori)

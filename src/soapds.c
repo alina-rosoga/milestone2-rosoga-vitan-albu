@@ -1,22 +1,6 @@
 /**
  * @file soapds.c
  * @brief PCD T31 - Implementari handlere SOAP (Milestone 2)
- *
- * Fiecare handler corespunde unei operatii din proto.h.
- *
- * REMOTE/IN  (cu transfer fisiere si procesare):
- *   ns__uploadFile, ns__downloadFile, ns__analyzeAudio, ns__extractVideoFrame,
- *   ns__getAudioMetadata, ns__convertAudio, ns__getJobStatus, ns__cancelJob
- *
- * ADMIN/UX (intretinere, fara transfer):
- *   ns__pingServer, ns__getServerStatus, ns__listServerFiles,
- *   ns__deleteServerFile, ns__getServerConfig, ns__setLogLevel,
- *   ns__getQueueStats, ns__clearOutputDir
- *
- * NOTE:
- *  - Toate alocarile vizibile clientului sunt facute prin gSOAP (soap_malloc/strdup).
- *  - Validarea cailor: NU permitem ".." in basename - prevenire path traversal.
- *  - Fisierele intra in input_dir si ies in output_dir.
  */
 
 #include <stdio.h>
@@ -26,232 +10,290 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <sys/types.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <time.h>
 #include <sys/resource.h>
 
-#include "soapH.h"
-/* NOTE: nsmap (namespaces[]) este inclus o singura data in server.c */
+#include "pcd_soap.h"
 
 #include "processing.h"
 #include "server.h"
 #include "jobqueue.h"
+#include "util.h"
 
-/* ---- Stari globale partajate (definite in server.c) ------ */
+#include <stddef.h>
+
+/* NOLINTBEGIN(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-easily-swappable-parameters,concurrency-mt-unsafe) */
+
 extern server_config_t g_cfg;
 extern job_queue_t      g_jobqueue;
 
-/* ---- Helpers --------------------------------------------- */
+#define ERR_MSG_BUF_SIZE     256
+#define SPEC_BASE_NAME_SIZE  256
+#define SPEC_OUT_NAME_SIZE   512
+#define LOG_LEVEL_MIN        0
+#define LOG_LEVEL_MAX        2
+#define ASYNC_STATUS_QUEUED  1
+#define DIR_TOKEN_INPUT      "input"
+#define DIR_TOKEN_OUTPUT     "output"
+#define SPEC_OUT_PREFIX      "spec_%s_%d.bin"
 
 static int path_is_safe(const char *name)
 {
-    if (!name || !*name) return 0;
-    if (strstr(name, "..")) return 0;
-    if (strchr(name, '/'))  return 0;   /* doar basename */
-    return 1;
+    if (name == NULL || *name == '\0') {
+        return 0;
+    }
+    if (strstr(name, "..") != NULL) {
+        return 0;
+    }
+    if (strchr(name, '/') != NULL) {
+        return 0;
+    }
+    return PATH_SAFE;
 }
 
 static const char *pick_dir(const char *dir_token, int prefer_output)
 {
-    if (dir_token && strcmp(dir_token, "input")  == 0) return g_cfg.input_dir;
-    if (dir_token && strcmp(dir_token, "output") == 0) return g_cfg.output_dir;
-    return prefer_output ? g_cfg.output_dir : g_cfg.input_dir;
+    if (dir_token != NULL && strcmp(dir_token, DIR_TOKEN_INPUT) == 0) {
+        return g_cfg.input_dir;
+    }
+    if (dir_token != NULL && strcmp(dir_token, DIR_TOKEN_OUTPUT) == 0) {
+        return g_cfg.output_dir;
+    }
+    if (prefer_output != 0) {
+        return g_cfg.output_dir;
+    }
+    return g_cfg.input_dir;
 }
 
 static void build_path(char *buf, size_t bufsz,
                        const char *dir, const char *name)
 {
-    snprintf(buf, bufsz, "%s/%s", dir, name);
+    (void)snprintf(buf, bufsz, "%s/%s", dir, name);
 }
 
-static char *soap_dup_str(struct soap *soap, const char *s)
+static char *soap_dup_str(struct soap *soap, const char *str)
 {
-    if (!s) s = "";
-    return soap_strdup(soap, s);
+    if (str == NULL) {
+        str = "";
+    }
+    return soap_strdup(soap, str);
 }
 
-static void log_op(const char *op, const char *fmt, ...)
+static void strerror_to_buf(char *buf, size_t bufsz)
 {
-    if (g_cfg.log_level <= 0) return;
-    fprintf(stdout, "[soap] %-22s ", op);
-    va_list ap; va_start(ap, fmt);
-    vfprintf(stdout, fmt, ap);
-    va_end(ap);
-    fprintf(stdout, "\n");
-    fflush(stdout);
+    (void)strerror_r(errno, buf, bufsz);
 }
 
-/* ============================================================ */
-/*  REMOTE / IN                                                 */
-/* ============================================================ */
+static void log_op(const char *op_tag, const char *msg_fmt, ...)
+{
+    if (g_cfg.log_level <= 0) {
+        return;
+    }
+    (void)fprintf(stdout, "[soap] %-22s ", op_tag);
+    {
+        va_list var_args;
+        va_start(var_args, msg_fmt);
+        (void)vfprintf(stdout, msg_fmt, var_args);
+        va_end(var_args);
+    }
+    (void)fprintf(stdout, "\n");
+    (void)fflush(stdout);
+}
 
-/* ---- uploadFile (client -> server) ----------------------- */
 int ns__uploadFile(struct soap *soap,
                    struct ns__UploadFileRequest *req,
                    struct ns__UploadFileResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->filename || !path_is_safe(req->filename)) {
-        res->statusCode    = -1;
+    char err_buf[ERR_MSG_BUF_SIZE];
+
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->filename == NULL || !path_is_safe(req->filename)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nume fisier invalid/lipsa");
         return SOAP_OK;
     }
-    const char *target = pick_dir(req->targetDir, 0 /* prefer input */);
-    mkdir(target, 0755);
+    const char *target = pick_dir(req->targetDir, 0);
+    mkdir(target, DIR_PERMISSIONS);
 
     char path[MAX_PATH_LEN];
     build_path(path, sizeof(path), target, req->filename);
 
-    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644);
-    if (fd < 0) {
-        res->statusCode = -1;
-        res->statusMessage = soap_dup_str(soap, strerror(errno));
+    int file_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, FILE_PERMISSIONS);
+    if (file_fd < 0) {
+        strerror_to_buf(err_buf, sizeof(err_buf));
+        res->statusCode = SOAP_STATUS_ERROR;
+        res->statusMessage = soap_dup_str(soap, err_buf);
         return SOAP_OK;
     }
     long total = 0;
-    if (req->payload.__ptr && req->payload.__size > 0) {
-        const unsigned char *p = req->payload.__ptr;
+    if (req->payload.__ptr != NULL && req->payload.__size > 0) {
+        const unsigned char *ptr = req->payload.__ptr;
         size_t rem = (size_t)req->payload.__size;
-        while (rem > 0) {
-            ssize_t n = write(fd, p, rem);
-            if (n < 0) { if (errno==EINTR) continue;
-                         res->statusCode=-1;
-                         res->statusMessage = soap_dup_str(soap, strerror(errno));
-                         close(fd); return SOAP_OK; }
-            p += n; rem -= (size_t)n; total += n;
+        while (rem > 0U) {
+            ssize_t nbytes = write(file_fd, ptr, rem);
+            if (nbytes < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                strerror_to_buf(err_buf, sizeof(err_buf));
+                res->statusCode = SOAP_STATUS_ERROR;
+                res->statusMessage = soap_dup_str(soap, err_buf);
+                (void)close(file_fd);
+                return SOAP_OK;
+            }
+            ptr += nbytes;
+            rem -= (size_t)nbytes;
+            total += nbytes;
         }
     }
-    close(fd);
+    (void)close(file_fd);
 
-    res->statusCode = 0;
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
-    res->savedPath     = soap_dup_str(soap, path);
-    res->bytesWritten  = total;
+    res->savedPath = soap_dup_str(soap, path);
+    res->bytesWritten = total;
     log_op("uploadFile", "%s (%ld bytes)", path, total);
     return SOAP_OK;
 }
 
-/* ---- downloadFile (server -> client) --------------------- */
 int ns__downloadFile(struct soap *soap,
                      struct ns__DownloadFileRequest *req,
                      struct ns__DownloadFileResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->filename || !path_is_safe(req->filename)) {
-        res->statusCode = -1;
+    char err_buf[ERR_MSG_BUF_SIZE];
+
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->filename == NULL || !path_is_safe(req->filename)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nume fisier invalid/lipsa");
         return SOAP_OK;
     }
-    const char *source = pick_dir(req->sourceDir, 1 /* prefer output */);
+    const char *source = pick_dir(req->sourceDir, PREFER_OUTPUT_DIR);
     char path[MAX_PATH_LEN];
     build_path(path, sizeof(path), source, req->filename);
 
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        res->statusCode = -1;
+    struct stat file_stat;
+    if (stat(path, &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Fisier negasit");
         return SOAP_OK;
     }
-    if ((size_t)st.st_size > SOAP_MAX_MSG_SIZE) {
-        res->statusCode = -1;
+    if ((size_t)file_stat.st_size > SOAP_MAX_MSG_SIZE) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap,
             "Fisier prea mare pentru transfer SOAP intr-un singur mesaj");
         return SOAP_OK;
     }
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        res->statusCode = -1;
-        res->statusMessage = soap_dup_str(soap, strerror(errno));
+    int file_fd = open(path, O_RDONLY);
+    if (file_fd < 0) {
+        strerror_to_buf(err_buf, sizeof(err_buf));
+        res->statusCode = SOAP_STATUS_ERROR;
+        res->statusMessage = soap_dup_str(soap, err_buf);
         return SOAP_OK;
     }
-    unsigned char *buf = (unsigned char *)soap_malloc(soap, (size_t)st.st_size);
-    if (!buf) { close(fd);
-        res->statusCode=-1;
+    unsigned char *buf = (unsigned char *)soap_malloc(soap, (size_t)file_stat.st_size);
+    if (buf == NULL) {
+        (void)close(file_fd);
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "OOM la alocare buffer");
-        return SOAP_OK; }
-    long total = 0;
-    while (total < st.st_size) {
-        ssize_t n = read(fd, buf+total, (size_t)(st.st_size-total));
-        if (n < 0) { if (errno==EINTR) continue;
-                     close(fd);
-                     res->statusCode=-1;
-                     res->statusMessage = soap_dup_str(soap, strerror(errno));
-                     return SOAP_OK; }
-        if (n == 0) break;
-        total += n;
+        return SOAP_OK;
     }
-    close(fd);
+    long total = 0;
+    while (total < file_stat.st_size) {
+        ssize_t nbytes = read(file_fd, buf + total,
+                              (size_t)(file_stat.st_size - total));
+        if (nbytes < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            strerror_to_buf(err_buf, sizeof(err_buf));
+            (void)close(file_fd);
+            res->statusCode = SOAP_STATUS_ERROR;
+            res->statusMessage = soap_dup_str(soap, err_buf);
+            return SOAP_OK;
+        }
+        if (nbytes == 0) {
+            break;
+        }
+        total += nbytes;
+    }
+    (void)close(file_fd);
 
-    res->statusCode = 0;
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
-    res->payload.__ptr  = buf;
+    res->payload.__ptr = buf;
     res->payload.__size = (int)total;
-    res->bytesSent      = total;
+    res->bytesSent = total;
     log_op("downloadFile", "%s (%ld bytes)", path, total);
     return SOAP_OK;
 }
 
-/* ---- analyzeAudio (sincron sau async via coada) ---------- */
 int ns__analyzeAudio(struct soap *soap,
                      struct ns__AnalyzeAudioRequest *req,
                      struct ns__AnalyzeAudioResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->inputFilename || !path_is_safe(req->inputFilename)) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->inputFilename == NULL ||
+        !path_is_safe(req->inputFilename)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "inputFilename invalid/lipsa");
         return SOAP_OK;
     }
 
     proc_request_t preq;
-    memset(&preq, 0, sizeof(preq));
+    safe_bzero(&preq, sizeof(preq));
     build_path(preq.input_path, MAX_PATH_LEN,
                g_cfg.input_dir, req->inputFilename);
 
-    /* output: spec_<input>.bin in output_dir */
-    char base[256]; strncpy(base, req->inputFilename, sizeof(base)-1);
-    char *dot = strrchr(base, '.'); if (dot) *dot = '\0';
-    char out_name[512];
-    snprintf(out_name, sizeof(out_name), "spec_%s_%d.bin",
-             base, (int)getpid());
+    char base[SPEC_BASE_NAME_SIZE];
+    safe_strncpy(base, req->inputFilename, sizeof(base));
+    {
+        char *dot = strrchr(base, '.');
+        if (dot != NULL) {
+            *dot = '\0';
+        }
+    }
+    char out_name[SPEC_OUT_NAME_SIZE];
+    (void)snprintf(out_name, sizeof(out_name), SPEC_OUT_PREFIX,
+                   base, (int)getpid());
     build_path(preq.output_path, MAX_PATH_LEN, g_cfg.output_dir, out_name);
 
-    preq.target_sr  = req->targetSampleRate > 0 ? req->targetSampleRate : DEFAULT_SR;
-    preq.n_fft      = req->nFft     > 0 ? req->nFft     : DEFAULT_N_FFT;
-    preq.hop_length = req->hopLength> 0 ? req->hopLength: DEFAULT_HOP_LENGTH;
-    preq.n_mels     = req->nMels    > 0 ? req->nMels    : DEFAULT_N_MELS;
+    preq.target_sr = req->targetSampleRate > 0 ? req->targetSampleRate : DEFAULT_SR;
+    preq.n_fft = req->nFft > 0 ? req->nFft : DEFAULT_N_FFT;
+    preq.hop_length = req->hopLength > 0 ? req->hopLength : DEFAULT_HOP_LENGTH;
+    preq.n_mels = req->nMels > 0 ? req->nMels : DEFAULT_N_MELS;
 
     if (req->async) {
         char jid[JOB_ID_LEN];
-        if (jobqueue_submit(&g_jobqueue, &preq, jid) != 0) {
-            res->statusCode = -1;
+        if (jobqueue_submit(&g_jobqueue, &preq, jid) != ERR_SUCCESS) {
+            res->statusCode = SOAP_STATUS_ERROR;
             res->statusMessage = soap_dup_str(soap, "Coada plina");
             return SOAP_OK;
         }
-        res->statusCode    = 1;
+        res->statusCode = ASYNC_STATUS_QUEUED;
         res->statusMessage = soap_dup_str(soap, "Queued");
-        res->jobId         = soap_dup_str(soap, jid);
+        res->jobId = soap_dup_str(soap, jid);
         log_op("analyzeAudio", "queued jobId=%s file=%s", jid, preq.input_path);
         return SOAP_OK;
     }
 
-    /* Sincron */
     proc_result_t pres;
-    memset(&pres, 0, sizeof(pres));
-    int rc = process_spectrogram(&preq, &pres);
+    safe_bzero(&pres, sizeof(pres));
+    int ret_code = process_spectrogram(&preq, &pres);
 
-    res->statusCode    = (rc == 0 && pres.status == 0) ? 0 : -1;
+    res->statusCode = (ret_code == ERR_SUCCESS && pres.status == ERR_SUCCESS)
+        ? ERR_SUCCESS : SOAP_STATUS_ERROR;
     res->statusMessage = soap_dup_str(soap, pres.error_msg);
-    if (res->statusCode == 0) {
+    if (res->statusCode == ERR_SUCCESS) {
         const char *base_out = strrchr(pres.output_path, '/');
         res->resultFilename = soap_dup_str(soap,
-                                base_out ? base_out+1 : pres.output_path);
-        res->sampleRate     = pres.sample_rate;
-        res->durationSeconds= pres.duration_s;
-        res->nMels          = pres.n_mels;
-        res->nFrames        = pres.n_frames;
+            base_out != NULL ? base_out + PATH_SEP_OFFSET : pres.output_path);
+        res->sampleRate = pres.sample_rate;
+        res->durationSeconds = pres.duration_s;
+        res->nMels = pres.n_mels;
+        res->nFrames = pres.n_frames;
     } else {
         res->resultFilename = soap_dup_str(soap, "");
     }
@@ -259,309 +301,318 @@ int ns__analyzeAudio(struct soap *soap,
     return SOAP_OK;
 }
 
-/* ---- extractVideoFrame ----------------------------------- */
 int ns__extractVideoFrame(struct soap *soap,
                           struct ns__ExtractFrameRequest *req,
                           struct ns__ExtractFrameResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->videoFilename || !path_is_safe(req->videoFilename) ||
-        !req->outputImageName || !path_is_safe(req->outputImageName)) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->videoFilename == NULL || !path_is_safe(req->videoFilename) ||
+        req->outputImageName == NULL || !path_is_safe(req->outputImageName)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nume video/output invalid");
         return SOAP_OK;
     }
     frame_request_t freq;
-    memset(&freq, 0, sizeof(freq));
-    build_path(freq.video_path,  MAX_PATH_LEN, g_cfg.input_dir,  req->videoFilename);
+    safe_bzero(&freq, sizeof(freq));
+    build_path(freq.video_path, MAX_PATH_LEN, g_cfg.input_dir, req->videoFilename);
     build_path(freq.output_path, MAX_PATH_LEN, g_cfg.output_dir, req->outputImageName);
     freq.timestamp_s = req->timestampSeconds;
 
     frame_result_t fres;
-    int rc = extract_video_frame(&freq, &fres);
-    res->statusCode    = (rc == 0) ? 0 : -1;
+    int ret_code = extract_video_frame(&freq, &fres);
+    res->statusCode = (ret_code == ERR_SUCCESS) ? ERR_SUCCESS : SOAP_STATUS_ERROR;
     res->statusMessage = soap_dup_str(soap, fres.error_msg);
-    res->resultFilename= soap_dup_str(soap, req->outputImageName);
-    res->frameWidth    = fres.width;
-    res->frameHeight   = fres.height;
+    res->resultFilename = soap_dup_str(soap, req->outputImageName);
+    res->frameWidth = fres.width;
+    res->frameHeight = fres.height;
     log_op("extractVideoFrame", "%s @%.2fs -> %dx%d (%d)",
-           freq.video_path, freq.timestamp_s, fres.width, fres.height, rc);
+           freq.video_path, freq.timestamp_s, fres.width, fres.height, ret_code);
     return SOAP_OK;
 }
 
-/* ---- getAudioMetadata ------------------------------------ */
 int ns__getAudioMetadata(struct soap *soap,
                          struct ns__GetAudioMetadataRequest *req,
                          struct ns__GetAudioMetadataResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->filename || !path_is_safe(req->filename)) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->filename == NULL || !path_is_safe(req->filename)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "filename invalid/lipsa");
         return SOAP_OK;
     }
     char path[MAX_PATH_LEN];
     build_path(path, sizeof(path), g_cfg.input_dir, req->filename);
-    audio_meta_t m;
-    if (read_audio_metadata(path, &m) != 0) {
-        res->statusCode = -1;
+    audio_meta_t meta;
+    if (read_audio_metadata(path, &meta) != ERR_SUCCESS) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Citire metadate esuata");
         return SOAP_OK;
     }
-    res->statusCode      = 0;
-    res->statusMessage   = soap_dup_str(soap, "OK");
-    res->sampleRate      = m.sample_rate;
-    res->channels        = m.channels;
-    res->bitsPerSample   = m.bits_per_sample;
-    res->numSamples      = m.n_samples;
-    res->durationSeconds = m.duration_s;
-    res->format          = soap_dup_str(soap, m.format);
-    log_op("getAudioMetadata", "%s -> %s", path, m.format);
+    res->statusCode = ERR_SUCCESS;
+    res->statusMessage = soap_dup_str(soap, "OK");
+    res->sampleRate = meta.sample_rate;
+    res->channels = meta.channels;
+    res->bitsPerSample = meta.bits_per_sample;
+    res->numSamples = meta.n_samples;
+    res->durationSeconds = meta.duration_s;
+    res->format = soap_dup_str(soap, meta.format);
+    log_op("getAudioMetadata", "%s -> %s", path, meta.format);
     return SOAP_OK;
 }
 
-/* ---- convertAudio --------------------------------------- */
 int ns__convertAudio(struct soap *soap,
                      struct ns__ConvertAudioRequest *req,
                      struct ns__ConvertAudioResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->inputFilename || !req->outputFilename ||
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->inputFilename == NULL || req->outputFilename == NULL ||
         !path_is_safe(req->inputFilename) || !path_is_safe(req->outputFilename)) {
-        res->statusCode = -1;
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nume fisiere invalide");
         return SOAP_OK;
     }
     convert_request_t creq;
-    memset(&creq, 0, sizeof(creq));
-    build_path(creq.input_path,  MAX_PATH_LEN, g_cfg.input_dir,  req->inputFilename);
+    safe_bzero(&creq, sizeof(creq));
+    build_path(creq.input_path, MAX_PATH_LEN, g_cfg.input_dir, req->inputFilename);
     build_path(creq.output_path, MAX_PATH_LEN, g_cfg.output_dir, req->outputFilename);
-    creq.target_sr       = req->targetSampleRate;
+    creq.target_sr = req->targetSampleRate;
     creq.target_channels = req->targetChannels;
 
     convert_result_t cres;
-    int rc = convert_audio(&creq, &cres);
-    res->statusCode    = (rc == 0) ? 0 : -1;
+    int ret_code = convert_audio(&creq, &cres);
+    res->statusCode = (ret_code == ERR_SUCCESS) ? ERR_SUCCESS : SOAP_STATUS_ERROR;
     res->statusMessage = soap_dup_str(soap, cres.error_msg);
-    res->resultFilename= soap_dup_str(soap, req->outputFilename);
-    res->sampleRate    = cres.sample_rate;
-    res->channels      = cres.channels;
-    res->numSamples    = cres.n_samples;
+    res->resultFilename = soap_dup_str(soap, req->outputFilename);
+    res->sampleRate = cres.sample_rate;
+    res->channels = cres.channels;
+    res->numSamples = cres.n_samples;
     log_op("convertAudio", "%s -> %s (%d Hz, %d ch)",
            creq.input_path, creq.output_path, cres.sample_rate, cres.channels);
     return SOAP_OK;
 }
 
-/* ---- getJobStatus --------------------------------------- */
 int ns__getJobStatus(struct soap *soap,
                      struct ns__JobStatusRequest *req,
                      struct ns__JobStatusResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->jobId) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->jobId == NULL) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "jobId lipsa");
         return SOAP_OK;
     }
-    job_state_t st;
+    job_state_t job_st;
     int prog;
     proc_result_t pres;
-    memset(&pres, 0, sizeof(pres));
-    if (jobqueue_query(&g_jobqueue, req->jobId, &st, &prog, &pres) != 0) {
-        res->statusCode = -1;
+    safe_bzero(&pres, sizeof(pres));
+    if (jobqueue_query(&g_jobqueue, req->jobId, &job_st, &prog, &pres) != ERR_SUCCESS) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "jobId necunoscut");
         return SOAP_OK;
     }
-    res->statusCode      = (int)st;
+    res->statusCode = (int)job_st;
     res->progressPercent = prog;
-    switch (st) {
+    switch (job_st) {
     case JOB_STATE_DONE: {
         const char *base_out = strrchr(pres.output_path, '/');
         res->resultFilename = soap_dup_str(soap,
-                                base_out ? base_out+1 : pres.output_path);
+            base_out != NULL ? base_out + PATH_SEP_OFFSET : pres.output_path);
         res->statusMessage = soap_dup_str(soap, "Done");
         break;
     }
-    case JOB_STATE_RUNNING:    res->statusMessage = soap_dup_str(soap, "Running");    break;
-    case JOB_STATE_QUEUED:     res->statusMessage = soap_dup_str(soap, "Queued");     break;
-    case JOB_STATE_CANCELLED:  res->statusMessage = soap_dup_str(soap, "Cancelled");  break;
+    case JOB_STATE_RUNNING:
+        res->statusMessage = soap_dup_str(soap, "Running");
+        break;
+    case JOB_STATE_QUEUED:
+        res->statusMessage = soap_dup_str(soap, "Queued");
+        break;
+    case JOB_STATE_CANCELLED:
+        res->statusMessage = soap_dup_str(soap, "Cancelled");
+        break;
     case JOB_STATE_FAILED:
-    default:                   res->statusMessage = soap_dup_str(soap, "Failed");     break;
+    default:
+        res->statusMessage = soap_dup_str(soap, "Failed");
+        break;
     }
-    if (!res->resultFilename) res->resultFilename = soap_dup_str(soap, "");
+    if (res->resultFilename == NULL) {
+        res->resultFilename = soap_dup_str(soap, "");
+    }
     return SOAP_OK;
 }
 
-/* ---- cancelJob ------------------------------------------ */
 int ns__cancelJob(struct soap *soap,
                   struct ns__CancelJobRequest *req,
                   struct ns__CancelJobResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->jobId) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->jobId == NULL) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "jobId lipsa");
         return SOAP_OK;
     }
-    int rc = jobqueue_cancel(&g_jobqueue, req->jobId);
-    res->statusCode    = (rc == 0) ? 0 : -1;
+    int ret_code = jobqueue_cancel(&g_jobqueue, req->jobId);
+    res->statusCode = (ret_code == ERR_SUCCESS) ? ERR_SUCCESS : SOAP_STATUS_ERROR;
     res->statusMessage = soap_dup_str(soap,
-        rc == 0 ? "Cancelled" : "Job inexistent sau deja terminat");
-    log_op("cancelJob", "%s -> %d", req->jobId, rc);
+        ret_code == ERR_SUCCESS ? "Cancelled" : "Job inexistent sau deja terminat");
+    log_op("cancelJob", "%s -> %d", req->jobId, ret_code);
     return SOAP_OK;
 }
 
-/* ============================================================ */
-/*  ADMIN / UX                                                  */
-/* ============================================================ */
-
-/* ---- pingServer ----------------------------------------- */
 int ns__pingServer(struct soap *soap,
                    struct ns__PingRequest *req,
                    struct ns__PingResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    res->statusCode    = 0;
+    safe_bzero(res, sizeof(*res));
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "pong");
     res->serverVersion = soap_dup_str(soap, SERVER_VERSION_STR);
-    res->serverEpoch   = (long)time(NULL);
+    res->serverEpoch = (long)time(NULL);
     log_op("pingServer", "from tag=%s",
-           req && req->clientTag ? req->clientTag : "(none)");
+           req != NULL && req->clientTag != NULL ? req->clientTag : "(none)");
     return SOAP_OK;
 }
 
-/* ---- getServerStatus ------------------------------------ */
 int ns__getServerStatus(struct soap *soap,
                         struct ns__ServerStatusRequest *req,
                         struct ns__ServerStatusResponse *res)
 {
     (void)req;
-    memset(res, 0, sizeof(*res));
+    safe_bzero(res, sizeof(*res));
 
-    int q, run, comp, fail, can, nw;
-    jobqueue_stats(&g_jobqueue, &q, &run, &comp, &fail, &can, &nw);
-    struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
+    job_queue_stats_t qstats;
+    jobqueue_stats(&g_jobqueue, &qstats);
 
-    char host[128] = {0};
-    gethostname(host, sizeof(host)-1);
+    struct rusage res_usage;
+    getrusage(RUSAGE_SELF, &res_usage);
 
-    res->statusCode    = 0;
+    char host[HOSTNAME_BUF_SIZE] = {0};
+    (void)gethostname(host, sizeof(host) - HOSTNAME_RESERVE_BYTE);
+
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
     res->uptimeSeconds = (long)(time(NULL) - g_cfg.start_time);
-    res->activeWorkers = run;
-    res->queuedJobs    = q;
-    res->completedJobs = comp;
-    res->failedJobs    = fail;
-    res->memoryKB      = ru.ru_maxrss;
-    res->hostname      = soap_dup_str(soap, host);
+    res->activeWorkers = qstats.running;
+    res->queuedJobs = qstats.queued;
+    res->completedJobs = qstats.completed;
+    res->failedJobs = qstats.failed;
+    res->memoryKB = res_usage.ru_maxrss;
+    res->hostname = soap_dup_str(soap, host);
     return SOAP_OK;
 }
 
-/* ---- listServerFiles ------------------------------------ */
 int ns__listServerFiles(struct soap *soap,
                         struct ns__ListFilesRequest *req,
                         struct ns__ListFilesResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    const char *dir = pick_dir(req ? req->dir : NULL, 1 /* default output */);
-    DIR *d = opendir(dir);
-    if (!d) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    const char *dir = pick_dir(req != NULL ? req->dir : NULL, PREFER_OUTPUT_DIR);
+    DIR *dir_ptr = opendir(dir);
+    if (dir_ptr == NULL) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "opendir esuat");
         return SOAP_OK;
     }
-    struct dirent *de;
+    struct dirent *dir_entry;
     int count = 0;
-    /* primul pas: numaram */
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
+    /* safe: handler SOAP serializat */
+    while ((dir_entry = readdir(dir_ptr)) != NULL) {
+        if (dir_entry->d_name[0] == '.') {
+            continue;
+        }
         count++;
     }
-    closedir(d);
+    (void)closedir(dir_ptr);
 
     struct ns__FileEntry *arr = (struct ns__FileEntry *)
         soap_malloc(soap, sizeof(struct ns__FileEntry) * (size_t)count);
     int idx = 0;
-    d = opendir(dir);
-    while (d && (de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
+    dir_ptr = opendir(dir);
+    while (dir_ptr != NULL && (dir_entry = readdir(dir_ptr)) != NULL) {
+        if (dir_entry->d_name[0] == '.') {
+            continue;
+        }
         char path[MAX_PATH_LEN];
-        build_path(path, sizeof(path), dir, de->d_name);
-        struct stat st; memset(&st, 0, sizeof(st));
-        stat(path, &st);
-        arr[idx].name  = soap_dup_str(soap, de->d_name);
-        arr[idx].size  = (long)st.st_size;
-        arr[idx].mtime = (long)st.st_mtime;
+        build_path(path, sizeof(path), dir, dir_entry->d_name);
+        struct stat file_stat;
+        safe_bzero(&file_stat, sizeof(file_stat));
+        (void)stat(path, &file_stat);
+        arr[idx].name = soap_dup_str(soap, dir_entry->d_name);
+        arr[idx].size = (long)file_stat.st_size;
+        arr[idx].mtime = (long)file_stat.st_mtime;
         idx++;
-        if (idx >= count) break;
+        if (idx >= count) {
+            break;
+        }
     }
-    if (d) closedir(d);
+    if (dir_ptr != NULL) {
+        (void)closedir(dir_ptr);
+    }
 
-    res->statusCode = 0;
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
-    res->entries.__ptr  = arr;
+    res->entries.__ptr = arr;
     res->entries.__size = idx;
     log_op("listServerFiles", "%s -> %d entries", dir, idx);
     return SOAP_OK;
 }
 
-/* ---- deleteServerFile ----------------------------------- */
 int ns__deleteServerFile(struct soap *soap,
                          struct ns__DeleteFileRequest *req,
                          struct ns__DeleteFileResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || !req->filename || !path_is_safe(req->filename)) {
-        res->statusCode = -1;
+    char err_buf[ERR_MSG_BUF_SIZE];
+
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->filename == NULL || !path_is_safe(req->filename)) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nume invalid/lipsa");
         return SOAP_OK;
     }
-    const char *dir = pick_dir(req->dir, 1);
+    const char *dir = pick_dir(req->dir, PREFER_OUTPUT_DIR);
     char path[MAX_PATH_LEN];
     build_path(path, sizeof(path), dir, req->filename);
     if (unlink(path) != 0) {
-        res->statusCode = -1;
-        res->statusMessage = soap_dup_str(soap, strerror(errno));
+        strerror_to_buf(err_buf, sizeof(err_buf));
+        res->statusCode = SOAP_STATUS_ERROR;
+        res->statusMessage = soap_dup_str(soap, err_buf);
         return SOAP_OK;
     }
-    res->statusCode = 0;
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
     log_op("deleteServerFile", "%s", path);
     return SOAP_OK;
 }
 
-/* ---- getServerConfig ------------------------------------ */
 int ns__getServerConfig(struct soap *soap,
                         struct ns__ConfigRequest *req,
                         struct ns__ConfigResponse *res)
 {
     (void)req;
-    memset(res, 0, sizeof(*res));
-    res->statusCode    = 0;
+    safe_bzero(res, sizeof(*res));
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
-    res->port          = g_cfg.port;
-    res->maxWorkers    = g_cfg.max_workers;
-    res->logLevel      = g_cfg.log_level;
-    res->outputDir     = soap_dup_str(soap, g_cfg.output_dir);
-    res->inputDir      = soap_dup_str(soap, g_cfg.input_dir);
-    res->soapEndpoint  = soap_dup_str(soap, g_cfg.soap_endpoint);
+    res->port = g_cfg.port;
+    res->maxWorkers = g_cfg.max_workers;
+    res->logLevel = g_cfg.log_level;
+    res->outputDir = soap_dup_str(soap, g_cfg.output_dir);
+    res->inputDir = soap_dup_str(soap, g_cfg.input_dir);
+    res->soapEndpoint = soap_dup_str(soap, g_cfg.soap_endpoint);
     return SOAP_OK;
 }
 
-/* ---- setLogLevel ---------------------------------------- */
 int ns__setLogLevel(struct soap *soap,
                     struct ns__SetLogLevelRequest *req,
                     struct ns__SetLogLevelResponse *res)
 {
-    memset(res, 0, sizeof(*res));
+    safe_bzero(res, sizeof(*res));
     int old = g_cfg.log_level;
-    if (req && req->newLogLevel >= 0 && req->newLogLevel <= 2) {
+    if (req != NULL && req->newLogLevel >= LOG_LEVEL_MIN &&
+        req->newLogLevel <= LOG_LEVEL_MAX) {
         g_cfg.log_level = req->newLogLevel;
-        res->statusCode = 0;
+        res->statusCode = ERR_SUCCESS;
         res->statusMessage = soap_dup_str(soap, "OK");
     } else {
-        res->statusCode = -1;
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Nivel invalid (0..2)");
     }
     res->oldLogLevel = old;
@@ -569,59 +620,67 @@ int ns__setLogLevel(struct soap *soap,
     return SOAP_OK;
 }
 
-/* ---- getQueueStats -------------------------------------- */
 int ns__getQueueStats(struct soap *soap,
                       struct ns__QueueStatsRequest *req,
                       struct ns__QueueStatsResponse *res)
 {
     (void)req;
-    memset(res, 0, sizeof(*res));
-    jobqueue_stats(&g_jobqueue,
-        &res->queued, &res->running,
-        &res->completed, &res->failed, &res->cancelled,
-        &res->workerThreads);
-    res->statusCode = 0;
+    safe_bzero(res, sizeof(*res));
+    {
+        job_queue_stats_t qstats;
+        jobqueue_stats(&g_jobqueue, &qstats);
+        res->queued = qstats.queued;
+        res->running = qstats.running;
+        res->completed = qstats.completed;
+        res->failed = qstats.failed;
+        res->cancelled = qstats.cancelled;
+        res->workerThreads = qstats.worker_threads;
+    }
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
     return SOAP_OK;
 }
 
-/* ---- clearOutputDir ------------------------------------- */
 int ns__clearOutputDir(struct soap *soap,
                        struct ns__ClearOutputRequest *req,
                        struct ns__ClearOutputResponse *res)
 {
-    memset(res, 0, sizeof(*res));
-    if (!req || req->confirm != 1) {
-        res->statusCode = -1;
+    safe_bzero(res, sizeof(*res));
+    if (req == NULL || req->confirm != VERBOSE_ENABLED) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "Trebuie confirm=1");
         return SOAP_OK;
     }
-    DIR *d = opendir(g_cfg.output_dir);
-    if (!d) {
-        res->statusCode = -1;
+    DIR *dir_ptr = opendir(g_cfg.output_dir);
+    if (dir_ptr == NULL) {
+        res->statusCode = SOAP_STATUS_ERROR;
         res->statusMessage = soap_dup_str(soap, "opendir esuat");
         return SOAP_OK;
     }
-    struct dirent *de;
+    struct dirent *dir_entry;
     int deleted = 0;
-    long freed  = 0;
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
+    long freed = 0;
+    /* safe: handler SOAP serializat */
+    while ((dir_entry = readdir(dir_ptr)) != NULL) {
+        if (dir_entry->d_name[0] == '.') {
+            continue;
+        }
         char path[MAX_PATH_LEN];
-        build_path(path, sizeof(path), g_cfg.output_dir, de->d_name);
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        build_path(path, sizeof(path), g_cfg.output_dir, dir_entry->d_name);
+        struct stat file_stat;
+        if (stat(path, &file_stat) == 0 && S_ISREG(file_stat.st_mode)) {
             if (unlink(path) == 0) {
                 deleted++;
-                freed += (long)st.st_size;
+                freed += (long)file_stat.st_size;
             }
         }
     }
-    closedir(d);
-    res->statusCode    = 0;
+    (void)closedir(dir_ptr);
+    res->statusCode = ERR_SUCCESS;
     res->statusMessage = soap_dup_str(soap, "OK");
-    res->filesDeleted  = deleted;
-    res->bytesFreed    = freed;
+    res->filesDeleted = deleted;
+    res->bytesFreed = freed;
     log_op("clearOutputDir", "deleted=%d freed=%ld", deleted, freed);
     return SOAP_OK;
 }
+/* NOLINTEND(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-easily-swappable-parameters,concurrency-mt-unsafe) */

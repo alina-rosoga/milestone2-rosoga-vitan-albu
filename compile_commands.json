@@ -1,0 +1,77 @@
+[
+  {
+    "arguments": [
+      "/usr/bin/gcc",
+      "-Wall",
+      "-Wextra",
+      "-Wno-unused-parameter",
+      "-Wno-unused-function",
+      "-Iinclude",
+      "-I/home/alina/.local/include",
+      "-I/usr/include/eigen3",
+      "-D_POSIX_C_SOURCE=200809L",
+      "-std=c11",
+      "-Wstrict-prototypes",
+      "-Wmissing-prototypes",
+      "-O2",
+      "-DNDEBUG",
+      "-c",
+      "-o",
+      "src/soapC.o",
+      "src/soapC.c"
+    ],
+    "directory": "/home/alina/milestone2",
+    "file": "/home/alina/milestone2/src/soapC.c",
+    "output": "/home/alina/milestone2/src/soapC.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/gcc",
+      "-Wall",
+      "-Wextra",
+      "-Wno-unused-parameter",
+      "-Wno-unused-function",
+      "-Iinclude",
+      "-I/home/alina/.local/include",
+      "-I/usr/include/eigen3",
+      "-D_POSIX_C_SOURCE=200809L",
+      "-std=c11",
+      "-Wstrict-prototypes",
+      "-Wmissing-prototypes",
+      "-O2",
+      "-DNDEBUG",
+      "-c",
+      "-o",
+      "src/soapServer.o",
+      "src/soapServer.c"
+    ],
+    "directory": "/home/alina/milestone2",
+    "file": "/home/alina/milestone2/src/soapServer.c",
+    "output": "/home/alina/milestone2/src/soapServer.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/gcc",
+      "-Wall",
+      "-Wextra",
+      "-Wno-unused-parameter",
+      "-Wno-unused-function",
+      "-Iinclude",
+      "-I/home/alina/.local/include",
+      "-I/usr/include/eigen3",
+      "-D_POSIX_C_SOURCE=200809L",
+      "-std=c11",
+      "-Wstrict-prototypes",
+      "-Wmissing-prototypes",
+      "-O2",
+      "-DNDEBUG",
+      "-c",
+      "-o",
+      "src/soapClient.o",
+      "src/soapClient.c"
+    ],
+    "directory": "/home/alina/milestone2",
+    "file": "/home/alina/milestone2/src/soapClient.c",
+    "output": "/home/alina/milestone2/src/soapClient.o"
+  }
+]

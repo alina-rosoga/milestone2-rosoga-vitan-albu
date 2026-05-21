@@ -8,6 +8,10 @@
 
 #include "server.h"
 
+#ifndef AUDIO_FORMAT_LEN
+#define AUDIO_FORMAT_LEN 64
+#endif
+
 /* ---- LibrosaC DSP defaults ------------------------------- */
 #define DEFAULT_SR          22050
 #define DEFAULT_N_FFT       2048
@@ -27,7 +31,7 @@ typedef struct {
 /* ---- Rezultat procesare --------------------------------- */
 typedef struct {
     int    status;          /* 0=OK, -1=err */
-    char   error_msg[256];
+    char   error_msg[LINE_BUF_SIZE];
     char   output_path[MAX_PATH_LEN];
     int    sample_rate;
     int    n_samples;
@@ -43,7 +47,7 @@ typedef struct {
     int    bits_per_sample;
     long   n_samples;
     double duration_s;
-    char   format[64];   /* "WAV PCM 16-bit", "MP3", "MP4" ... */
+    char   format[AUDIO_FORMAT_LEN];
 } audio_meta_t;
 
 /* ---- Cerere conversie audio ----------------------------- */
@@ -56,7 +60,7 @@ typedef struct {
 
 typedef struct {
     int    status;
-    char   error_msg[256];
+    char   error_msg[LINE_BUF_SIZE];
     int    sample_rate;
     int    channels;
     long   n_samples;
@@ -71,7 +75,7 @@ typedef struct {
 
 typedef struct {
     int    status;
-    char   error_msg[256];
+    char   error_msg[LINE_BUF_SIZE];
     int    width;
     int    height;
 } frame_result_t;

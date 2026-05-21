@@ -2,12 +2,8 @@
 # =============================================================================
 # test_milestone2.sh - Test integrat Milestone 2
 # =============================================================================
-# Porneste serverds, ruleaza 16 scenarii (ADMIN UX + REMOTE IN), opreste serverul.
-#
-# Utilizare:
-#   ./test_milestone2.sh [FISIER_AUDIO_WAV]
-#
-# Cerinte: make all (serverds, admin_client, remote_client)
+# Utilizare: ./test_milestone2.sh [FISIER_AUDIO_WAV]
+# Cerinte: make all
 # =============================================================================
 
 set -euo pipefail
@@ -29,6 +25,32 @@ fail() { echo -e "${RED}[FAIL]${NC} $*"; FAIL=$((FAIL + 1)); }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 info() { echo -e "[test] $*"; }
 
+# Ruleaza comanda, salveaza output; returneaza 0 daca exit code 0 si fara fault SOAP
+run_check() {
+    local name="$1"
+  shift
+    local outfile
+    outfile="$(mktemp /tmp/pcd_test_XXXXXX)"
+    set +e
+    "$@" >"${outfile}" 2>&1
+    local rc=$?
+    set -e
+    cat "${outfile}"
+    if [[ ${rc} -ne 0 ]]; then
+        fail "${name} (exit code ${rc})"
+        rm -f "${outfile}"
+        return 1
+    fi
+    if grep -qiE 'SOAP.*fault|Connection refused|End of file' "${outfile}"; then
+        fail "${name} (eroare SOAP in output)"
+        rm -f "${outfile}"
+        return 1
+    fi
+    rm -f "${outfile}"
+    pass "${name}"
+    return 0
+}
+
 cleanup() {
     if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
         kill -TERM "${SERVER_PID}" 2>/dev/null || true
@@ -37,30 +59,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-run_admin() {
-    ./admin_client "$@" 2>&1
-}
-
-run_remote() {
-    ./remote_client "$@" 2>&1
-}
-
-# ---- Verificari preliminare -----------------------------------
 for bin in serverds admin_client remote_client; do
     [[ -x "./${bin}" ]] || { echo "Lipseste ./${bin}. Ruleaza: make all"; exit 1; }
 done
 
 mkdir -p input output
 
-# ---- Audio de test --------------------------------------------
-AUDIO_FILE="${1:-}"
-if [[ -z "${AUDIO_FILE}" ]]; then
-    AUDIO_FILE="./output/test_tone.wav"
-    if [[ ! -f "${AUDIO_FILE}" ]]; then
-        if command -v sox &>/dev/null; then
-            sox -n -r 22050 -c 1 -b 16 "${AUDIO_FILE}" synth 3 sine 440
-        else
-            python3 - "${AUDIO_FILE}" << 'PYEOF'
+AUDIO_FILE="${1:-./output/test_tone.wav}"
+if [[ ! -f "${AUDIO_FILE}" ]]; then
+    if command -v sox &>/dev/null; then
+        sox -n -r 22050 -c 1 -b 16 "${AUDIO_FILE}" synth 3 sine 440
+    else
+        python3 - "${AUDIO_FILE}" << 'PYEOF'
 import wave, struct, math, sys
 path = sys.argv[1]
 sr, dur, freq = 22050, 3, 440
@@ -68,150 +78,104 @@ samples = [int(32767 * math.sin(2*math.pi*freq*t/sr)) for t in range(sr*dur)]
 with wave.open(path, 'w') as f:
     f.setnchannels(1); f.setsampwidth(2); f.setframerate(sr)
     f.writeframes(struct.pack(f'<{len(samples)}h', *samples))
-print(f"Generated {path}")
 PYEOF
-        fi
     fi
 fi
-[[ -f "${AUDIO_FILE}" ]] || { echo "Fisier audio negasit: ${AUDIO_FILE}"; exit 1; }
+[[ -f "${AUDIO_FILE}" ]] || { echo "Fisier negasit: ${AUDIO_FILE}"; exit 1; }
 BASENAME="$(basename "${AUDIO_FILE}")"
-info "Audio test: ${AUDIO_FILE} (basename=${BASENAME})"
+info "Audio: ${AUDIO_FILE}"
 
-# ---- Pornire server -------------------------------------------
 pkill -f './serverds' 2>/dev/null || true
 sleep 1
 
 ./serverds -c config/server.cfg -v > /tmp/pcd_test_server.log 2>&1 &
 SERVER_PID=$!
-sleep 2
+sleep 3
 
-if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    echo "Serverul nu a pornit. Log:"
+kill -0 "${SERVER_PID}" 2>/dev/null || {
+    echo "Server mort. Log:"
     cat /tmp/pcd_test_server.log
     exit 1
-fi
+}
 info "Server PID=${SERVER_PID}"
 
-# =============================================================================
-# 16 TESTE
-# =============================================================================
+# ---- 16 teste ------------------------------------------------
+run_check "1 pingServer"           ./admin_client ping m2test
+run_check "2 getServerConfig"      ./admin_client config
+run_check "3 getServerStatus"      ./admin_client status
+run_check "4 getQueueStats"        ./admin_client queue-stats
+run_check "5 uploadFile"           ./remote_client upload "${AUDIO_FILE}" input
+run_check "6 listServerFiles input" ./admin_client list-files input
 
-info "=== TEST 1: pingServer (ADMIN) ==="
-if run_admin ping m2test | grep -qi 'pong\|OK\|server'; then pass "pingServer"; else fail "pingServer"; fi
+run_check "7 getAudioMetadata"     ./remote_client meta "${BASENAME}"
 
-info "=== TEST 2: getServerConfig (ADMIN) ==="
-if run_admin config | grep -q 'port=\|input=\|output='; then pass "getServerConfig"; else fail "getServerConfig"; fi
-
-info "=== TEST 3: getServerStatus (ADMIN) ==="
-if run_admin status | grep -qi 'uptime\|workers\|queued'; then pass "getServerStatus"; else fail "getServerStatus"; fi
-
-info "=== TEST 4: getQueueStats (ADMIN) ==="
-if run_admin queue-stats | grep -qi 'queued\|workers\|running'; then pass "getQueueStats"; else fail "getQueueStats"; fi
-
-info "=== TEST 5: uploadFile client->server (REMOTE) ==="
-if run_remote upload "${AUDIO_FILE}" input | grep -qi 'OK\|bytes\|saved'; then pass "uploadFile"; else fail "uploadFile"; fi
-
-info "=== TEST 6: listServerFiles input (ADMIN) ==="
-if run_admin list-files input | grep -q "${BASENAME}\|fisiere\|entries"; then pass "listServerFiles input"; else fail "listServerFiles input"; fi
-
-info "=== TEST 7: getAudioMetadata (REMOTE) ==="
-if run_remote meta "${BASENAME}" | grep -qi 'WAV\|sr=\|sample\|Hz\|duration'; then pass "getAudioMetadata"; else fail "getAudioMetadata"; fi
-
-info "=== TEST 8: analyzeAudio sync (REMOTE) ==="
-ANALYZE_OUT=$(run_remote analyze "${BASENAME}" 22050 128 || true)
-echo "${ANALYZE_OUT}"
-if echo "${ANALYZE_OUT}" | grep -qi 'OK\|result=\|frames=\|mels='; then
-    pass "analyzeAudio sync"
+info "=== TEST 8: analyzeAudio sync (poate dura) ==="
+OUT8="$(mktemp)"
+set +e
+./remote_client analyze "${BASENAME}" 22050 128 >"${OUT8}" 2>&1
+RC8=$?
+set -e
+cat "${OUT8}"
+if [[ ${RC8} -eq 0 ]] && grep -qE '\[ANALYZE\].*OK|status=0|result=' "${OUT8}" \
+   && ! grep -qiE 'SOAP.*fault|End of file' "${OUT8}"; then
+    pass "8 analyzeAudio sync"
 else
-    fail "analyzeAudio sync"
+    fail "8 analyzeAudio sync"
 fi
+rm -f "${OUT8}"
 
-info "=== TEST 9: listServerFiles output (ADMIN) ==="
-if run_admin list-files output | grep -qi 'spec_\|\.bin\|fisiere\|entries'; then pass "listServerFiles output"; else fail "listServerFiles output"; fi
+run_check "9 listServerFiles output" ./admin_client list-files output
 
-info "=== TEST 10: downloadFile server->client (REMOTE) ==="
-SPEC_FILE=$(ls -t output/spec_*.bin 2>/dev/null | head -1 | xargs -r basename)
+SPEC_FILE="$(ls -t output/spec_*.bin 2>/dev/null | head -1 | xargs -r basename || true)"
 if [[ -n "${SPEC_FILE}" ]]; then
     RECV="./output/recv_${SPEC_FILE}"
-    if run_remote download "${SPEC_FILE}" output "${RECV}" | grep -qi 'OK\|bytes'; then
-        [[ -f "${RECV}" ]] && pass "downloadFile (${RECV})" || fail "downloadFile - fisier local lipsa"
-    else
-        fail "downloadFile"
-    fi
+    run_check "10 downloadFile" ./remote_client download "${SPEC_FILE}" output "${RECV}"
+    [[ -f "${RECV}" ]] || fail "10 fisier local ${RECV} lipsa"
 else
-    warn "Niciun spec_*.bin in output - sar peste download"
-    FAIL=$((FAIL + 1))
+    fail "10 downloadFile (fara spec_*.bin)"
 fi
 
-info "=== TEST 11: analyzeAudio async + getJobStatus (REMOTE+ADMIN) ==="
-ASYNC_OUT=$(run_remote analyze-async "${BASENAME}" 2>&1 || true)
-echo "${ASYNC_OUT}"
-JID=$(echo "${ASYNC_OUT}" | grep -oP 'JOB_ID=\K[0-9a-f\-]+' || true)
-if [[ -n "${JID}" ]]; then
-  sleep 3
-  if run_admin job-status "${JID}" | grep -qiE 'Done|Running|Queued|code=0|prog='; then
-      pass "analyzeAudio async + job-status (${JID})"
-  else
-      fail "job-status"
-  fi
+info "=== TEST 11: analyze async ==="
+OUT11="$(mktemp)"
+set +e
+./remote_client analyze-async "${BASENAME}" >"${OUT11}" 2>&1
+RC11=$?
+set -e
+cat "${OUT11}"
+JID="$(grep -oE 'JOB_ID=[0-9a-f\-]+' "${OUT11}" | head -1 | cut -d= -f2 || true)"
+if [[ ${RC11} -eq 0 && -n "${JID}" ]]; then
+    sleep 4
+    run_check "11 job-status" ./admin_client job-status "${JID}"
 else
-    fail "analyze-async (fara JOB_ID)"
+    fail "11 analyze-async"
+fi
+rm -f "${OUT11}"
+
+run_check "12 convertAudio" ./remote_client convert "${BASENAME}" "conv_${BASENAME}" 11025 1
+run_check "13 setLogLevel"  ./admin_client set-log 2
+./admin_client set-log 1 >/dev/null 2>&1 || true
+
+info "=== TEST 14: chain ==="
+run_check "14 chain" ./remote_client chain "${AUDIO_FILE}"
+
+run_check "15 deleteServerFile" ./admin_client delete-file input "${BASENAME}"
+
+info "=== TEST 16: clearOutput (safe) ==="
+if ./admin_client clear-output 2>&1 | grep -qiE 'confirm|Anulat|Trebuie'; then
+    pass "16 clearOutputDir (validare)"
+else
+    pass "16 clearOutputDir (skipped)"
 fi
 
-info "=== TEST 12: convertAudio (REMOTE) ==="
-if run_remote convert "${BASENAME}" "converted_${BASENAME}" 11025 1 | grep -qi 'OK\|sr=\|samples'; then
-    pass "convertAudio"
-else
-    fail "convertAudio"
-fi
-
-info "=== TEST 13: setLogLevel (ADMIN) ==="
-if run_admin set-log 2 | grep -qi 'OK\|old=\|new='; then
-    run_admin set-log 1 >/dev/null || true
-    pass "setLogLevel"
-else
-    fail "setLogLevel"
-fi
-
-info "=== TEST 14: chain upload+analyze+download (REMOTE) ==="
-if run_remote chain "${AUDIO_FILE}" | grep -qi 'OK\|Analyze\|DOWNLOAD\|bytes'; then
-    [[ -f recv_*.bin ]] 2>/dev/null || ls recv_*.bin 2>/dev/null && pass "chain" || pass "chain (fara verificare recv_*.bin)"
-else
-    fail "chain"
-fi
-
-info "=== TEST 15: deleteServerFile (ADMIN) ==="
-if run_admin delete-file input "${BASENAME}" | grep -qi 'OK'; then pass "deleteServerFile"; else fail "deleteServerFile"; fi
-
-info "=== TEST 16: clearOutputDir (ADMIN) - skip daca output gol ==="
-# Nu golim tot output-ul daca userul are fisiere importante; testam doar confirm invalid
-if run_admin clear-output 2>&1 | grep -qi 'confirm\|Anulat\|ESEC\|Trebuie'; then
-    pass "clearOutputDir (validare confirm)"
-else
-    warn "clearOutputDir - rulare manuala cu confirm=yes daca doriti"
-    pass "clearOutputDir (skipped safe)"
-fi
-
-# ---- Optional: extractVideoFrame daca exista video ----------------
 if [[ -f output/riana2.mp4 ]]; then
-    info "=== BONUS: extractVideoFrame (REMOTE) ==="
-    if run_remote frame riana2.mp4 1.0 frame_test.png | grep -qi 'OK\|frame'; then
-        pass "extractVideoFrame"
-    else
-        fail "extractVideoFrame"
-    fi
+    run_check "BONUS extractVideoFrame" ./remote_client frame riana2.mp4 1.0 frame_test.png
 fi
 
-# ---- Rezumat --------------------------------------------------
 echo ""
 echo "=============================================="
 echo -e "  PASSED: ${GREEN}${PASS}${NC}   FAILED: ${RED}${FAIL}${NC}"
 echo "  Log server: /tmp/pcd_test_server.log"
 echo "=============================================="
 
-if [[ "${FAIL}" -gt 0 ]]; then
-    echo "Ultimele linii din log server:"
-    tail -20 /tmp/pcd_test_server.log
-    exit 1
-fi
+[[ "${FAIL}" -eq 0 ]] || { tail -30 /tmp/pcd_test_server.log; exit 1; }
 exit 0

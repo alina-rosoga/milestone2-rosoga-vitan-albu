@@ -1,0 +1,50 @@
+# =============================================================================
+# PCD T31 - Configuratie Clang-Tidy (Nivel A + B + C)
+# =============================================================================
+# Obligatoriu conform cerintelor cursului (Analiza Statica & Compilare).
+# Modificarile pe parcursul semestrului sunt permise.
+#
+# Rulare (dupa generarea compile_commands.json):
+#   bear -- make -j1 all
+#   ./scripts/run-clang-tidy.sh
+#   ./scripts/clang-tidy-level-ab.sh
+#
+# NU suprascrie --checks manual (pierzi excluderile de mai jos).
+# Daca rulezi manual, adauga:
+#   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+#   -bugprone-easily-swappable-parameters,-concurrency-mt-unsafe
+# =============================================================================
+
+---
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-security.insecureAPI.*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  cert-*,
+  concurrency-*,
+  -concurrency-mt-unsafe,
+  misc-*,
+  performance-*,
+  portability-*,
+  readability-*
+
+WarningsAsErrors: '*'
+
+HeaderFilterRegex: ''
+
+# Cerut in enuntul cursului (unele versiuni LLVM vechi):
+# AnalyzeTemporaryDtors: false
+# LLVM 18+ ignora/elimina aceasta cheie; lasati comentat pe Ubuntu 24.04.
+
+# Opțiuni utile pentru verificările menționate explicit la Nivel A/B
+CheckOptions:
+  - key: readability-magic-numbers.IgnoredIntegerValues
+    value: '0,1,2,3,4,-1,8,10,16,32,64'
+  - key: readability-magic-numbers.IgnoredFloatingPointValues
+    value: '0.0,1.0,2.0'
+  - key: cert-pos44-c.DisallowedFunctionNames
+    value: 'system,popen'

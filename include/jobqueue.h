@@ -66,12 +66,12 @@ typedef struct {
  * Initializeaza coada si porneste n_workers thread-uri worker.
  * @return 0 la succes, -1 la esec.
  */
-int  jobqueue_init(job_queue_t *q, int n_workers);
+int  jobqueue_init(job_queue_t *jqueue, int n_workers);
 
 /**
  * Opreste workerii (asteapta finalizarea celor in lucru) si elibereaza memorie.
  */
-void jobqueue_destroy(job_queue_t *q);
+void jobqueue_destroy(job_queue_t *jqueue);
 
 /**
  * Adauga un job in coada. Genereaza job_id intern.
@@ -79,7 +79,7 @@ void jobqueue_destroy(job_queue_t *q);
  * @param out_id Buffer >= JOB_ID_LEN, primeste id-ul generat.
  * @return 0 la succes, -1 la esec (coada plina sau alocare esuata).
  */
-int  jobqueue_submit(job_queue_t *q, const proc_request_t *req,
+int  jobqueue_submit(job_queue_t *jqueue, const proc_request_t *req,
                      char out_id[JOB_ID_LEN]);
 
 /**
@@ -87,7 +87,7 @@ int  jobqueue_submit(job_queue_t *q, const proc_request_t *req,
  * @return 0 la succes (umple *state, *progress, *res daca state==DONE),
  *        -1 daca jobul nu este gasit.
  */
-int  jobqueue_query(job_queue_t *q, const char *job_id,
+int  jobqueue_query(job_queue_t *jqueue, const char *job_id,
                     job_state_t *state, int *progress, proc_result_t *res);
 
 /**
@@ -95,14 +95,20 @@ int  jobqueue_query(job_queue_t *q, const char *job_id,
  * dar nu intrerupe brutal procesul curent (best-effort).
  * @return 0 la succes, -1 daca jobul nu exista sau este deja finalizat.
  */
-int  jobqueue_cancel(job_queue_t *q, const char *job_id);
+int  jobqueue_cancel(job_queue_t *jqueue, const char *job_id);
+
+typedef struct {
+    int queued;
+    int running;
+    int completed;
+    int failed;
+    int cancelled;
+    int worker_threads;
+} job_queue_stats_t;
 
 /**
  * Statistici totale coada.
  */
-void jobqueue_stats(job_queue_t *q,
-                    int *queued, int *running,
-                    int *completed, int *failed, int *cancelled,
-                    int *worker_threads);
+void jobqueue_stats(job_queue_t *jqueue, job_queue_stats_t *stats);
 
 #endif /* JOBQUEUE_H */
