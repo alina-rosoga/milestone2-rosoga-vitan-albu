@@ -36,16 +36,22 @@ SOAP_GEN_SRCS = src/soapC.c src/soapServer.c src/soapClient.c
 
 # Modulele server-side comune
 SERVER_OBJS = src/server.o src/soapds.o src/processing.o src/config_loader.o \
-              src/jobqueue.o src/soapC.o src/soapServer.o
+              src/jobqueue.o src/inotifyds.o src/soapC.o src/soapServer.o
 
 ADMIN_OBJS  = src/admin_client.o src/soapC.o src/soapClient.o
 REMOTE_OBJS = src/remote_client.o src/soapC.o src/soapClient.o
+
+# Server TCP raw cu poll() (INET brut, fara gSOAP)
+INETDS_OBJS  = src/inetds2.o src/processing.o src/config_loader.o
+
+# Client TCP raw cu opcode-uri (spectrograma + upload + download)
+INETSAMPLE_OBJS = src/inetsample2.o
 
 # Demo M1 (compatibilitate retroactiva)
 DEMO_OBJS   = src/demo_milestone1.o src/processing.o src/config_loader.o
 
 # Tinte
-TARGETS = serverds admin_client remote_client demo_milestone1
+TARGETS = serverds admin_client remote_client inetds2 inetsample2 demo_milestone1
 
 all: dirs soap_gen $(TARGETS)
 
@@ -64,6 +70,12 @@ admin_client: $(ADMIN_OBJS)
 
 remote_client: $(REMOTE_OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_GSOAP) $(LIB_M)
+
+inetds2: $(INETDS_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_CFG) $(LIB_PTHREAD) $(LIB_M)
+
+inetsample2: $(INETSAMPLE_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_M)
 
 demo_milestone1: $(DEMO_OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIB_CFG) $(LIB_M)

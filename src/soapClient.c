@@ -17,7 +17,7 @@ A commercial use license is available from Genivia Inc., contact@genivia.com
 #endif
 #include "soapH.h"
 
-SOAP_SOURCE_STAMP("@(#) soapClient.c ver 2.8.132 2026-05-19 14:55:23 GMT")
+SOAP_SOURCE_STAMP("@(#) soapClient.c ver 2.8.132 2026-06-12 11:54:15 GMT")
 
 
 SOAP_FMAC5 int SOAP_FMAC6 soap_call_ns__uploadFile(struct soap *soap, const char *soap_endpoint, const char *soap_action, struct ns__UploadFileRequest *req, struct ns__UploadFileResponse *res)

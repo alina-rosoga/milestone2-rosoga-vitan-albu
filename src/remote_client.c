@@ -342,7 +342,9 @@ static int op_chain(struct soap *soap, const char *endpoint,
 static void usage(const char *prog)
 {
     (void)fprintf(stderr,
-        "Utilizare: %s [-s URL] <comanda> [args]\n"
+        "Utilizare: %s [-s URL] [comanda [args...]]\n"
+        "  Fara comanda -> meniu interactiv cu toate operatiile\n\n"
+        "Comenzi disponibile:\n"
         "  upload         <local-file> [target-dir]\n"
         "  download       <remote-name> <source-dir> <local-out>\n"
         "  analyze        <remote-name> [sr] [mels]\n"
@@ -464,6 +466,189 @@ static const remote_cmd_def_t g_remote_cmds[] = {
     { "chain",          MIN_CLI_ARGS,         run_cmd_chain },
 };
 
+/* ============================================================ */
+/*  Citire linie din stdin (utilitara pentru meniu interactiv)    */
+/* ============================================================ */
+
+static int read_line(char *buf, size_t bufsz)
+{
+    if (fgets(buf, (int)bufsz, stdin) == NULL) {
+        return ERR_FAILURE;
+    }
+    size_t line_len = strlen(buf);
+    while (line_len > 0U &&
+           (buf[line_len - TRIM_CHAR_OFFSET] == '\n' ||
+            buf[line_len - TRIM_CHAR_OFFSET] == '\r')) {
+        buf[--line_len] = '\0';
+    }
+    return (int)line_len;
+}
+
+/* ============================================================ */
+/*  Meniu interactiv remote_client (interfata text)              */
+/* ============================================================ */
+
+/**
+ * Tipuri de optiuni disponibile in meniul interactiv.
+ * Aceleasi operatii ca in modul CLI, dar cu interfata prietenoasa.
+ */
+typedef enum {
+    RMENU_EXIT          = 0,
+    RMENU_UPLOAD        = 1,
+    RMENU_DOWNLOAD      = 2,
+    RMENU_ANALYZE       = 3,
+    RMENU_ANALYZE_ASYNC = 4,
+    RMENU_STATUS        = 5,
+    RMENU_CANCEL        = 6,
+    RMENU_META          = 7,
+    RMENU_CONVERT       = 8,
+    RMENU_FRAME         = 9,
+    RMENU_CHAIN         = 10
+} remote_menu_opt_t;
+
+/**
+ * Afiseaza meniul interactiv cu toate operatiile disponibile.
+ */
+static void show_remote_menu(void)
+{
+    (void)fprintf(stdout,
+        "\n=== PCD T31 - CLIENT REMOTE (IN) - MENIU INTERACTIV ===\n"
+        "  1) upload          - Incarca fisier pe server\n"
+        "  2) download        - Descarca fisier de pe server\n"
+        "  3) analyze (sinc)  - Analiza spectrograma (sincron)\n"
+        "  4) analyze (async) - Analiza spectrograma (asincrona)\n"
+        "  5) status job      - Verifica starea unui job\n"
+        "  6) cancel job      - Anuleaza un job\n"
+        "  7) metadata audio  - Afiseaza metadate fisier audio\n"
+        "  8) convert audio   - Converteste format audio\n"
+        "  9) extract frame   - Extrage cadru din video\n"
+        " 10) chain           - Flux complet: upload+analiza+download\n"
+        "  0) exit\n"
+        "Optiune: ");
+    (void)fflush(stdout);
+}
+
+/**
+ * Bucla interactiva a clientului remote.
+ * Citeste optiunea utilizatorului, solicita parametrii necesari
+ * si apeleaza operatia SOAP corespunzatoare.
+ */
+static void interactive_loop(struct soap *soap, const char *endpoint)
+{
+    char line[LINE_BUF_SIZE];
+    char buf1[PATH_BUF_SIZE], buf2[PATH_BUF_SIZE], buf3[PATH_BUF_SIZE];
+
+    for (;;) {
+        show_remote_menu();
+        if (read_line(line, sizeof(line)) < 0) {
+            break;
+        }
+
+        remote_menu_opt_t menu_opt = (remote_menu_opt_t)safe_atoi(line);
+
+        switch (menu_opt) {
+        case RMENU_EXIT:
+            return;
+
+        case RMENU_UPLOAD:
+            (void)fprintf(stdout, "Cale fisier local: ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            (void)fprintf(stdout, "Director destinatie (input/output) [input]: ");
+            if (read_line(buf2, sizeof(buf2)) <= 0) {
+                safe_strncpy(buf2, "input", sizeof(buf2));
+            }
+            op_upload(soap, endpoint, buf1, buf2);
+            break;
+
+        case RMENU_DOWNLOAD:
+            (void)fprintf(stdout, "Nume fisier remote: ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            (void)fprintf(stdout, "Director sursa (input/output) [output]: ");
+            if (read_line(buf2, sizeof(buf2)) <= 0) {
+                safe_strncpy(buf2, "output", sizeof(buf2));
+            }
+            (void)fprintf(stdout, "Cale fisier local de salvare: ");
+            if (read_line(buf3, sizeof(buf3)) <= 0) { break; }
+            op_download(soap, endpoint, buf1, buf2, buf3);
+            break;
+
+        case RMENU_ANALYZE:
+            (void)fprintf(stdout, "Nume fisier audio (pe server): ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            (void)fprintf(stdout, "Sample rate (0=implicit): ");
+            if (read_line(buf2, sizeof(buf2)) <= 0) { buf2[0] = '0'; buf2[1] = '\0'; }
+            (void)fprintf(stdout, "Nr benzi Mel (0=implicit): ");
+            if (read_line(buf3, sizeof(buf3)) <= 0) { buf3[0] = '0'; buf3[1] = '\0'; }
+            op_analyze(soap, endpoint, buf1, 0,
+                       safe_atoi(buf2), safe_atoi(buf3), 0, 0, NULL);
+            break;
+
+        case RMENU_ANALYZE_ASYNC: {
+            char job_id[MENU_JOB_BUF_SIZE] = {0};
+            (void)fprintf(stdout, "Nume fisier audio (pe server): ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            op_analyze(soap, endpoint, buf1, ASYNC_MODE_ON,
+                       0, 0, 0, 0, job_id);
+            if (job_id[0] != '\0') {
+                (void)fprintf(stdout, "Job ID returnat: %s\n", job_id);
+            }
+            break;
+        }
+
+        case RMENU_STATUS:
+            (void)fprintf(stdout, "Job ID: ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            op_status(soap, endpoint, buf1);
+            break;
+
+        case RMENU_CANCEL:
+            (void)fprintf(stdout, "Job ID de anulat: ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            op_cancel(soap, endpoint, buf1);
+            break;
+
+        case RMENU_META:
+            (void)fprintf(stdout, "Nume fisier audio (pe server): ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            op_meta(soap, endpoint, buf1);
+            break;
+
+        case RMENU_CONVERT:
+            (void)fprintf(stdout, "Fisier intrare (pe server): ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            (void)fprintf(stdout, "Fisier iesire (pe server): ");
+            if (read_line(buf2, sizeof(buf2)) <= 0) { break; }
+            (void)fprintf(stdout, "Sample rate (0=pastrat): ");
+            if (read_line(buf3, sizeof(buf3)) <= 0) { buf3[0] = '0'; buf3[1] = '\0'; }
+            (void)fprintf(stdout, "Nr canale (0=mono): ");
+            if (read_line(line, sizeof(line)) <= 0) { line[0] = '0'; line[1] = '\0'; }
+            op_convert(soap, endpoint, buf1, buf2,
+                       safe_atoi(buf3), safe_atoi(line));
+            break;
+
+        case RMENU_FRAME:
+            (void)fprintf(stdout, "Fisier video (pe server): ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            (void)fprintf(stdout, "Timestamp (secunde): ");
+            if (read_line(buf2, sizeof(buf2)) <= 0) { break; }
+            (void)fprintf(stdout, "Nume PNG iesire: ");
+            if (read_line(buf3, sizeof(buf3)) <= 0) { break; }
+            op_frame(soap, endpoint, buf1, safe_atof(buf2), buf3);
+            break;
+
+        case RMENU_CHAIN:
+            (void)fprintf(stdout, "Cale fisier audio local: ");
+            if (read_line(buf1, sizeof(buf1)) <= 0) { break; }
+            op_chain(soap, endpoint, buf1);
+            break;
+
+        default:
+            (void)fprintf(stdout, "Optiune necunoscuta.\n");
+            break;
+        }
+    }
+}
+
 static int dispatch_command(struct soap *soap, const char *endpoint,
                             const char *cmd, char **args, int n_args)
 {
@@ -505,14 +690,6 @@ int main(int argc, char *argv[])
             return EXIT_ERR_USAGE;
         }
     }
-    if (optind >= argc) {
-        usage(argv[0]);
-        return EXIT_ERR_USAGE;
-    }
-
-    char **cmd_args = argv + optind;
-    int n_cmd_args = argc - optind;
-
     struct soap soap;
     soap_init(&soap);
     soap.send_timeout = SOAP_TIMEOUT_LONG_SEC;
@@ -521,9 +698,19 @@ int main(int argc, char *argv[])
 
     LOG("INIT", "endpoint=%s", endpoint);
 
-    int ret_code = dispatch_command(&soap, endpoint, cmd_args[INDEX_FIRST],
+    int ret_code = ERR_SUCCESS;
+
+    if (optind >= argc) {
+        /* Fara comanda CLI -> lansam meniul interactiv */
+        interactive_loop(&soap, endpoint);
+    } else {
+        /* Mod CLI: dispatch comanda direct */
+        char **cmd_args = argv + optind;
+        int n_cmd_args = argc - optind;
+        ret_code = dispatch_command(&soap, endpoint, cmd_args[INDEX_FIRST],
                                     cmd_args + INDEX_SECOND,
                                     n_cmd_args - INDEX_SECOND);
+    }
 
     soap_destroy(&soap);
     soap_end(&soap);

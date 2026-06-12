@@ -18,6 +18,7 @@
 #include "server.h"
 #include "config_loader.h"
 #include "jobqueue.h"
+#include "inotifyds.h"
 #include "util.h"
 
 /* NOLINTBEGIN(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,bugprone-easily-swappable-parameters,concurrency-mt-unsafe) */
@@ -156,6 +157,26 @@ int main(int argc, char *argv[])
     }
     (void)fprintf(stdout, "[server] Job queue: %d workeri\n", g_cfg.max_workers);
 
+    /* --- Pornire fir INotify pentru monitorizarea directoarelor input/ si output/ --- */
+    pthread_t inotify_tid;
+    volatile int inotify_shutdown = 0;
+    inotify_config_t inotify_cfg;
+    safe_bzero(&inotify_cfg, sizeof(inotify_cfg));
+    inotify_cfg.input_dir     = g_cfg.input_dir;
+    inotify_cfg.output_dir    = g_cfg.output_dir;
+    inotify_cfg.job_queue     = &g_jobqueue;
+    inotify_cfg.shutdown_flag = &inotify_shutdown;
+    inotify_cfg.callback      = NULL; /* fara callback suplimentar */
+    inotify_cfg.callback_data = NULL;
+
+    if (inotify_start(&inotify_cfg, &inotify_tid) == ERR_SUCCESS) {
+        (void)fprintf(stdout, "[server] INotify: monitorizare activa pe %s si %s\n",
+                g_cfg.input_dir, g_cfg.output_dir);
+    } else {
+        (void)fprintf(stderr, "[server] AVERTISMENT: INotify nu a pornit "
+                "(monitorizarea fisierelor dezactivata)\n");
+    }
+
     struct soap soap;
     soap_init(&soap);
     soap.send_timeout = SOAP_TIMEOUT_S;
@@ -167,6 +188,11 @@ int main(int argc, char *argv[])
     int ret_code = run_soap_server(&soap, &g_cfg);
 
     (void)fprintf(stdout, "[server] Cleanup...\n");
+
+    /* Semnalam oprirea firului INotify (g_running == 0 din SIGTERM/SIGINT) */
+    inotify_shutdown = 1;
+    inotify_stop(inotify_tid);
+
     soap_destroy(&soap);
     soap_end(&soap);
     soap_done(&soap);
